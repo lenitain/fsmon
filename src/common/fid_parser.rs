@@ -4,8 +4,8 @@ use crate::common::monitor::factory::{FanotifyFactory, MAX_DIRS_PER_MARK};
 use anyhow::{Context, Result};
 use fanotify_fid::consts::{
     FAN_ACCESS, FAN_ATTRIB, FAN_CLOSE_NOWRITE, FAN_CLOSE_WRITE, FAN_CREATE, FAN_DELETE,
-    FAN_DELETE_SELF, FAN_EVENT_ON_CHILD, FAN_FS_ERROR, FAN_MARK_ADD, FAN_MODIFY, FAN_MOVE_SELF,
-    FAN_MOVED_FROM, FAN_MOVED_TO, FAN_ONDIR, FAN_OPEN, FAN_OPEN_EXEC, FAN_RENAME,
+    FAN_DELETE_SELF, FAN_EVENT_ON_CHILD, FAN_FS_ERROR, FAN_MODIFY, FAN_MOVE_SELF, FAN_MOVED_FROM,
+    FAN_MOVED_TO, FAN_ONDIR, FAN_OPEN, FAN_OPEN_EXEC, FAN_RENAME,
 };
 use fanotify_fid::prelude::*;
 use std::collections::VecDeque;
@@ -367,7 +367,7 @@ pub(crate) fn mark_directory_at(
 ) -> Result<()> {
     let safe_mask = mask & !FAN_FS_ERROR;
     factory
-        .mark(fan_fd, &[dir_fd.as_fd()], FAN_MARK_ADD, safe_mask)
+        .add_marks(fan_fd, &[dir_fd.as_fd()], safe_mask)
         .context("fanotify factory mark (fd-level) failed")
 }
 
@@ -378,7 +378,7 @@ pub(crate) fn unmark_directory_at(
     dir_fd: &OwnedFd,
 ) -> Result<()> {
     factory
-        .mark(fan_fd, &[dir_fd.as_fd()], FAN_MARK_REMOVE, 0)
+        .remove_marks(fan_fd, &[dir_fd.as_fd()])
         .context("fanotify factory mark removal failed")
 }
 
@@ -504,7 +504,7 @@ fn flush_pending_marks(
         return;
     }
     let dir_fds: Vec<BorrowedFd<'_>> = pending.iter().map(|fd| fd.as_fd()).collect();
-    let _ = factory.mark(fan_fd, &dir_fds, FAN_MARK_ADD, mask);
+    let _ = factory.add_marks(fan_fd, &dir_fds, mask);
     pending.clear();
 }
 
@@ -526,7 +526,7 @@ mod tests {
     #[test]
     fn decode_resolves_a_cached_parent_and_drops_an_unknown_one() {
         let dir = tempfile::tempdir().unwrap();
-        let fsid = fanotify_fid::handle::fsid_of_path(dir.path()).unwrap();
+        let fsid = EventFsid::of_marked_path(dir.path()).unwrap();
         let handle =
             fanotify_fid::handle::handle_from_fd(std::fs::File::open(dir.path()).unwrap()).unwrap();
 
@@ -572,7 +572,7 @@ mod tests {
         std::fs::create_dir_all(&old_dir).unwrap();
         std::fs::create_dir_all(&new_dir).unwrap();
 
-        let fsid = fanotify_fid::handle::fsid_of_path(&old_dir).unwrap();
+        let fsid = EventFsid::of_marked_path(&old_dir).unwrap();
         let old_handle =
             fanotify_fid::handle::handle_from_fd(std::fs::File::open(&old_dir).unwrap()).unwrap();
         let new_handle =
@@ -617,7 +617,7 @@ mod tests {
     #[test]
     fn decode_keeps_a_rename_with_one_unknown_half() {
         let dir = tempfile::tempdir().unwrap();
-        let fsid = fanotify_fid::handle::fsid_of_path(dir.path()).unwrap();
+        let fsid = EventFsid::of_marked_path(dir.path()).unwrap();
         let handle =
             fanotify_fid::handle::handle_from_fd(std::fs::File::open(dir.path()).unwrap()).unwrap();
 
@@ -651,7 +651,7 @@ mod tests {
     #[test]
     fn decode_carries_fs_error_and_the_unparsed_count() {
         let dir = tempfile::tempdir().unwrap();
-        let fsid = fanotify_fid::handle::fsid_of_path(dir.path()).unwrap();
+        let fsid = EventFsid::of_marked_path(dir.path()).unwrap();
         let handle =
             fanotify_fid::handle::handle_from_fd(std::fs::File::open(dir.path()).unwrap()).unwrap();
 

@@ -30,6 +30,13 @@ jobs:
       - name: Run unit tests
         run: cargo test --lib --bins -- --test-threads=2
 
+      - name: Run live fanotify tests
+        # The live tests are #[ignore]d because a local `cargo test` may run
+        # where fanotify is unavailable. They use inode marks, the only anchor
+        # fsmon places, so the stock runner needs no extra capability.
+        run: cargo test --lib -- --ignored --test-threads=1
+        timeout-minutes: 5
+
       - name: Run integration tests
         run: cargo test --test '*' -- --test-threads=2
 

@@ -815,9 +815,27 @@ impl FanotifyFactory {
         Ok(unsafe { OwnedFd::from_raw_fd(raw) })
     }
 
-    /// Add (`FAN_MARK_ADD`) or remove (`FAN_MARK_REMOVE`) marks on
-    /// already-open directories belonging to `fan_fd`'s group.
-    pub(crate) fn mark(
+    /// Add inode marks on the directories `dir_fds` name.
+    ///
+    /// The anchor is this factory's contract, not a caller choice: fsmon marks
+    /// directories by inode, and [`DirCache`](crate::common::dir_cache::DirCache)
+    /// keys its entries with the fsid such a mark caches.  A mount or filesystem
+    /// mark would cache a different fsid on btrfs and make those keys wrong.
+    pub(crate) fn add_marks(
+        &self,
+        fan_fd: &OwnedFd,
+        dir_fds: &[BorrowedFd<'_>],
+        mask: u64,
+    ) -> Result<()> {
+        self.request_mark(fan_fd, dir_fds, fanotify_fid::consts::FAN_MARK_ADD, mask)
+    }
+
+    /// Remove the inode marks on the directories `dir_fds` name.
+    pub(crate) fn remove_marks(&self, fan_fd: &OwnedFd, dir_fds: &[BorrowedFd<'_>]) -> Result<()> {
+        self.request_mark(fan_fd, dir_fds, fanotify_fid::consts::FAN_MARK_REMOVE, 0)
+    }
+
+    fn request_mark(
         &self,
         fan_fd: &OwnedFd,
         dir_fds: &[BorrowedFd<'_>],
@@ -990,12 +1008,7 @@ mod tests {
         std::fs::create_dir(&sub).expect("create subdir");
         let sub_fd = open_dir_safe(&sub).expect("open subdir");
         factory
-            .mark(
-                &fan_fd,
-                &[sub_fd.as_fd()],
-                fanotify_fid::consts::FAN_MARK_ADD,
-                event_mask(),
-            )
+            .add_marks(&fan_fd, &[sub_fd.as_fd()], event_mask())
             .expect("factory adds mark");
         assert!(factory.is_alive(), "factory alive after mark request");
 

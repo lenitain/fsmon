@@ -5,8 +5,7 @@ use crate::common::monitored::PathEntry;
 use crate::common::utils::{SizeFilter, SizeOp};
 use crate::common::{EventType, FileEvent};
 use fanotify_fid::consts::{
-    FAN_CREATE, FAN_DELETE, FAN_EVENT_ON_CHILD, FAN_MARK_ADD, FAN_MARK_FILESYSTEM, FAN_MODIFY,
-    FAN_ONDIR, FAN_RENAME,
+    FAN_CREATE, FAN_DELETE, FAN_EVENT_ON_CHILD, FAN_MARK_ADD, FAN_MODIFY, FAN_ONDIR, FAN_RENAME,
 };
 use fanotify_fid::prelude::*;
 use jiff::Timestamp;
@@ -392,10 +391,16 @@ fn make_event(path: &str, event_type: EventType, pid: u32, size: u64) -> FileEve
     }
 }
 
-// ---- Integration tests (require sudo) ----
+// ---- Live fanotify tests ----
+//
+// These place inode marks, the only anchor fsmon uses in production, so a
+// `FAN_REPORT_FID` group needs no `CAP_SYS_ADMIN`.  They stay ignored because a
+// plain `cargo test` may run where fanotify is unavailable (a container with the
+// syscall filtered, or a kernel without FID support); CI runs them explicitly
+// with `--ignored`.
 
 #[test]
-#[ignore]
+#[ignore = "live fanotify; CI runs it with --ignored"]
 fn test_fanotify_init() {
     let fan = Fanotify::new(
         FAN_CLOEXEC
@@ -405,11 +410,14 @@ fn test_fanotify_init() {
             | FAN_REPORT_DIR_FID
             | FAN_REPORT_NAME,
     );
-    assert!(fan.is_ok(), "fanotify_init should succeed with root");
+    assert!(
+        fan.is_ok(),
+        "a FAN_REPORT_FID group should need no CAP_SYS_ADMIN"
+    );
 }
 
 #[test]
-#[ignore]
+#[ignore = "live fanotify; CI runs it with --ignored"]
 fn test_fanotify_mark_directory() {
     let test_dir = std::env::temp_dir().join("fsmon_test_mark");
     std::fs::create_dir_all(&test_dir).unwrap();
@@ -425,11 +433,12 @@ fn test_fanotify_mark_directory() {
     .unwrap();
 
     let mask = FAN_CREATE | FAN_DELETE | FAN_CLOSE_WRITE;
-    // The path form, anchored at the working directory.
-    let result = fan.mark(FAN_MARK_ADD | FAN_MARK_FILESYSTEM, mask, &test_dir);
+    // The path form, anchored at the working directory.  FAN_MARK_ADD without
+    // a mount or filesystem flag is the inode mark production uses.
+    let result = fan.mark(FAN_MARK_ADD, mask, &test_dir);
     assert!(
         result.is_ok(),
-        "fanotify_mark should succeed on existing directory"
+        "fanotify_mark should succeed on an existing directory"
     );
 
     // The descriptor form: the third way to name the object, resolving no path.
@@ -445,7 +454,7 @@ fn test_fanotify_mark_directory() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "live fanotify; CI runs it with --ignored"]
 fn test_fanotify_mark_nonexistent_path() {
     let fan = Fanotify::new(
         FAN_CLOEXEC
@@ -500,19 +509,22 @@ fn test_fanotify_mark_null_byte_path_no_root() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "live fanotify; CI runs it with --ignored"]
 fn test_monitor_run_captures_events() {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
-    let test_dir = std::env::temp_dir().join("fsmon_test_events");
-    std::fs::create_dir_all(&test_dir).unwrap();
-    let test_dir_for_cleanup = test_dir.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let test_dir = dir.path().to_path_buf();
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let counter = Arc::new(AtomicUsize::new(0));
-    let counter_clone = counter.clone();
-    let test_dir_clone = test_dir.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+
+    let counter_task = counter.clone();
+    let stop_task = stop.clone();
+    let test_dir_task = test_dir.clone();
 
     let handle = rt.spawn(async move {
         let fan = Fanotify::new(
@@ -526,8 +538,11 @@ fn test_monitor_run_captures_events() {
         .unwrap();
 
         let mask = FAN_CREATE | FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD | FAN_ONDIR;
-        fan.mark(FAN_MARK_ADD | FAN_MARK_FILESYSTEM, mask, &test_dir_clone)
-            .unwrap();
+        fan.mark(FAN_MARK_ADD, mask, &test_dir_task).unwrap();
+
+        // The group is live before the writer starts, so no event can be
+        // created in the window between spawn and mark.
+        let _ = ready_tx.send(());
 
         // No directory in the cache, so there is nothing to resolve and this
         // counts what the reader produced, not what it could place.
@@ -536,45 +551,50 @@ fn test_monitor_run_captures_events() {
         let resolver = PathResolver::new(&store, &mounts);
 
         let mut buf = vec![0u8; 4096];
-        let start = std::time::Instant::now();
-        while start.elapsed() < std::time::Duration::from_millis(200) {
+        while !stop_task.load(Ordering::Relaxed) {
             let mut events = match fan.read_events(&mut buf) {
                 Ok(events) => events,
                 // An empty queue is not a failure.
                 Err(err) if err.is_would_block() => {
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
                     continue;
                 }
                 Err(err) => panic!("read_events failed: {err}"),
             };
             let _ = resolver.resolve_events(&mut events);
             if !events.is_empty() {
-                counter_clone.fetch_add(events.len(), Ordering::SeqCst);
+                counter_task.fetch_add(events.len(), Ordering::SeqCst);
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-
-        drop(fan);
     });
 
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the fanotify group should be marked before the writer starts");
 
     for i in 0..3 {
-        let path = test_dir.join(format!("test_{}.txt", i));
-        let mut f = std::fs::File::create(&path).unwrap();
-        writeln!(f, "content {}", i).unwrap();
+        std::fs::write(
+            test_dir.join(format!("test_{i}.txt")),
+            format!("content {i}\n"),
+        )
+        .unwrap();
     }
 
+    // A loaded CI runner may take longer than the old fixed 200 ms window.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while counter.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    stop.store(true, Ordering::Relaxed);
     rt.block_on(handle).unwrap();
 
     let events_captured = counter.load(Ordering::SeqCst);
     assert!(
         events_captured > 0,
-        "Should capture at least some events, got {}",
-        events_captured
+        "should capture at least some events, got {events_captured}"
     );
-
-    let _ = std::fs::remove_dir_all(&test_dir_for_cleanup);
 }
 
 // ---- Subscribe tests ----

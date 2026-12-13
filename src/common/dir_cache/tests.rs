@@ -6,15 +6,16 @@
 //! filesystem is in play: a handle is issued **by a filesystem**, so two of
 //! them can hand out the same bytes for different directories.  These tests
 //! pin the isolation, because getting it wrong does not fail loudly — it
-//! resolves a rename to the wrong path.
+//! resolves a rename to the wrong path.  fanotify-fid 0.10 names the scoping
+//! value `EventFsid`: the fsid a mark caches and every FID event carries.
 
 use super::*;
 use std::time::Duration;
 
-/// Two filesystems, neither of them the one `/tmp` is on, so a stray real
-/// filesystem id cannot make a test pass by accident.
-const FS_A: Fsid = (0x0000_5eed, 0x0000_0001);
-const FS_B: Fsid = (0x0000_5eed, 0x0000_0002);
+/// Two event-fsid scopes, neither of them the one `/tmp` is on, so a stray real
+/// scope cannot make a test pass by accident.
+const FS_A: EventFsid = EventFsid::from_raw((0x0000_5eed, 0x0000_0001));
+const FS_B: EventFsid = EventFsid::from_raw((0x0000_5eed, 0x0000_0002));
 
 /// The same handle bytes, as two different filesystems would report them.
 const SHARED_HANDLE: &[u8] = &[0x01, 0x02, 0x03, 0x04];

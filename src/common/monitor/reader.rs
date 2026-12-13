@@ -102,7 +102,9 @@ impl Monitor {
                     raw_fd
                 );
             }
-            let afd = match AsyncFd::new(owned_fan_fd) {
+            // SAFETY: `owned_fan_fd` owns the descriptor and moves into the
+            // AsyncFd, which keeps it open and unchanged for its lifetime.
+            let afd = match unsafe { AsyncFd::register(owned_fan_fd) } {
                 Ok(a) => {
                     if debug {
                         debug_log!(debug, "reader {} AsyncFd created, entering loop", raw_fd);

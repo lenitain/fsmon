@@ -457,13 +457,19 @@ impl Monitor {
         // Build inotify AsyncFd for tokio event loop
         let inotify_async = self.inotify_state.inotify.as_ref().map(|ino| {
             let fd = ino.as_raw_fd();
-            AsyncFd::new(crate::common::fid_parser::FanFd(fd)).expect("inotify AsyncFd")
+            // SAFETY: `fd` belongs to `ino`, which lives in `self` for the whole
+            // `run` and outlives this AsyncFd.  `FanFd` only carries the same
+            // descriptor number; it never closes or replaces it.
+            unsafe { AsyncFd::register(crate::common::fid_parser::FanFd(fd)) }
+                .expect("inotify AsyncFd")
         });
 
         // Build proc connector AsyncFd for tokio event loop
         let proc_afd = proc_conn.and_then(|conn| {
             let fd = conn.as_raw_fd();
-            match AsyncFd::new(conn) {
+            // SAFETY: `conn` owns its descriptor and moves into the AsyncFd,
+            // which keeps it open and unchanged for its lifetime.
+            match unsafe { AsyncFd::register(conn) } {
                 Ok(a) => Some(a),
                 Err(e) => {
                     eprintln!("[ERROR] AsyncFd for proc connector fd {}: {}", fd, e);
