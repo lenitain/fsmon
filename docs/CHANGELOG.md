@@ -5,12 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-13
 
 The product surface is now the attributed event stream and the control plane. The
 read-side query commands and the log-retention implementation are gone; `jq` and
 `logrotate` own those jobs. This is a breaking change under the crate's pre-1.0
-policy; the release number is left for the release commit.
+policy.
 
 ### Added
 

@@ -69,7 +69,7 @@ Live consumers can subscribe to the daemon's Unix socket instead of following th
 
 ## Current state
 
-The crate version is 0.5.7; the [changelog](docs/CHANGELOG.md) has an Unreleased entry for the stream changes in this checkout. Linux only. The crate is pre-1.0, so a minor release may change behavior. The daemon uses fanotify FID marks and event-driven cn_proc tracking; Rust 1.88 or newer builds the crate. What each command records and returns is in [Specification](docs/SPEC.md); the JSONL fields and socket messages are in [Protocol](docs/PROTOCOL.md).
+The crate version is 0.6.0; the [changelog](docs/CHANGELOG.md) covers the stream changes in this release. Linux only. The crate is pre-1.0, so a minor release may change behavior. The daemon uses fanotify FID marks and event-driven cn_proc tracking; Rust 1.88 or newer builds the crate. What each command records and returns is in [Specification](docs/SPEC.md); the JSONL fields and socket messages are in [Protocol](docs/PROTOCOL.md).
 
 ## Documentation
 
