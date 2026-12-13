@@ -12,6 +12,73 @@ read-side query commands and the log-retention implementation are gone; `jq` and
 `logrotate` own those jobs. This is a breaking change under the crate's pre-1.0
 policy; the release number is left for the release commit.
 
+### Added
+
+- **fsmon-owned attribution snapshots.** `AttributionStore` keys `comm`,
+  `cmd`, and `user` by `ProcessKey`, not by raw PID, and keeps them for retired
+  generations. proc-tree continues to own topology only; attribution payloads
+  no longer have to live in the upstream library.
+- **Reader and writer loss accounting.** The reader reports decoded events,
+  pathless drops, overflow records, unresolved renames, and one-sided renames;
+  the writer reports broadcast lag and disk-buffer drops. `fsmon health` and the
+  periodic metrics line expose them. Overflow is an episode count, not an exact
+  lost-event count.
+
+### Changed
+
+- **The ancestry chain follows immutable creation lineage, not the current
+  parent.** A parent that exits after the fork remains in the chain through
+  proc-tree's tombstone history. `ppid` still reports the current parent, so the
+  two can differ after reparenting; this is intentional and documented.
+- **`comm` prefers the live `/proc` answer.** The tracker's `comm` can lag an
+  exec because cn_proc emits COMM only on `PR_SET_NAME`; a live `/proc` read is
+  now authoritative, with the tracker value used when the process is gone.
+- **Fanotify masks are per path.** A `-t all` entry no longer broadens every
+  other marked directory. Recursive marks add the structural events needed to
+  discover new subdirectories and notice a root leaving the tree, while output
+  filtering remains per entry. New subdirectories inherit the mask of the
+  entries that actually cover them, and `max_depth` is applied relative to each
+  root.
+
+### Fixed
+
+- **Dynamic `remove` now narrows and actually removes fanotify masks.**
+  `FAN_MARK_REMOVE` was called with an empty mask, which the kernel rejects with
+  `EINVAL`; both call sites discarded the error, so the inode mark stayed in
+  place while the daemon reported the entry as removed. The factory now takes
+  the mask to remove, and `remove_path`/`add_path` compute the owner union
+  (explicit paths, recursive ancestors, temporary parent marks) and apply only
+  the delta. A recursive root's removal walks its marked descendants as well,
+  and removing a nested path no longer drops an ancestor's coverage. `fsmon
+  remove _global` now matches the global group, whose internal cmd is `None`,
+  instead of treating `_global` as a literal process name.
+- **Attribution uses the retired snapshot instead of leaving fields empty.**
+  `get_proc_info` and `patch_pending_events` looked only at the current
+  generation; an event whose process exited between the read and the batch lost
+  `comm`/`cmd`/`user` even when `AttributionStore` still had them. They now
+  fall back to the retired key. On `exec`, the tracker's pre-exec `comm` is
+  cleared as well, so the chain cannot present the old image under the current
+  one, and `/proc` is read once for the new image's `comm`/`cmd`. A `comm`
+  update that precedes an `exec` in the same netlink read no longer overwrites
+  the new image's fields.
+- **A pid reused after the event was read is no longer attributed to the new
+  process.** The reader stamps `CLOCK_MONOTONIC` on each decoded event; if the
+  pid's current generation was born after that instant, the event is treated as
+  unattributable instead of inheriting the new process's name. The window
+  between event generation and the read remains, and a retired key is not
+  recoverable while a newer generation claims the pid.
+- **Exit timestamps are forwarded to the tracker.** The kernel's
+  `PROC_EVENT_EXIT` timestamp was mapped to `None`, which made a valid exit look
+  older than the process's birth and left event-created processes live. Exit
+  events now carry their real timestamp.
+- **Overflow records are observable again.** `FAN_Q_OVERFLOW` has no path, so
+  the reader previously dropped it before the processor's warning branch and
+  the loss left no trace. The reader now counts it before the path requirement,
+  prints the warning, and exposes the counter.
+- **A target-only rename records the half that resolved.** The processor used
+  to discard the fused event when the source parent was unknown; the reader now
+  keeps the target path so `MOVED_TO` survives.
+
 ### Removed
 
 - **`fsmon query`, `fsmon changes`, and `fsmon clean`.** JSONL is the query
@@ -35,13 +102,6 @@ policy; the release number is left for the release commit.
   rotation moves subsequent events to the new file. An externally deleted file is
   recreated. File logging still retries a failed disk every 10 seconds through a
   10,000-event buffer.
-- **The ancestry chain is captured at batch time and rebuilt after the second
-  proc drain only for the same process generation.** A fork that was already
-  queued when the file event arrived is now part of the record; a process that
-  exits between the drains keeps the chain captured earlier, and a pid reused
-  before the patch keeps the old generation's chain. `[daemon].chain_global`
-  (default `true`) extends chain building to `_global` entries; set it to
-  `false` on high-volume global watches to reduce `/proc` reads.
 - **Subscription `track_cmd` filters by routing group.** It compares the record's
   `group`, not whether the chain is empty or contains a `comm`. A `_global`
   record with a chain still matches `_global`.

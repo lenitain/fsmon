@@ -118,6 +118,12 @@ A malformed command produces a transient error before any command runs:
   ],
   "unprivileged": false,
   "dir_cache_misses": 0,
+  "reader_decoded": 0,
+  "events_dropped_no_path": 0,
+  "fanotify_overflows": 0,
+  "rename_sides_missing": 0,
+  "writer_lagged": 0,
+  "disk_dropped": 0,
   "factory_alive": true
 }
 ```
@@ -133,10 +139,16 @@ A malformed command produces a transient error before any command runs:
 | `readers[].restarts` | integer | Spawn count, including the initial spawn. |
 | `readers[].fd` | integer | Fanotify fd number in the daemon process. |
 | `unprivileged` | boolean | The group is `FANOTIFY_UNPRIV`; PID attribution is degraded to `0`. |
-| `dir_cache_misses` | integer | Directory-handle lookups that produced no path. A miss is a dropped event. |
+| `dir_cache_misses` | integer | Directory-handle lookups that produced no path. One event can cause more than one lookup. |
+| `reader_decoded` | integer | Raw events that produced at least one usable record. |
+| `events_dropped_no_path` | integer | Events dropped because no path could be recovered. |
+| `fanotify_overflows` | integer | Overflow records; each represents an unknown number of lost events. |
+| `rename_sides_missing` | integer | Renames where exactly one half could be placed; the other half was recorded. |
+| `writer_lagged` | integer | Output records missed by the log writer's lagging receiver. |
+| `disk_dropped` | integer | Output records dropped because the disk-retry buffer was full. |
 | `factory_alive` | boolean | The privileged fanotify factory subprocess is running. |
 
-`unprivileged`, `dir_cache_misses`, and `factory_alive` carry `#[serde(default)]`, so an older daemon's response can be parsed without them.
+The loss counters and `unprivileged`, `dir_cache_misses`, and `factory_alive` carry `#[serde(default)]`, so an older daemon's response can be parsed without them.
 
 ## Event records
 
@@ -156,7 +168,7 @@ Subscribers receive the same `FileEvent` shape that the event writer writes to `
 | `file_size` | integer | Size at recording time, possibly `0` when unknown. |
 | `ppid` | integer | Parent thread-group ID; missing in old logs means `0`. |
 | `tgid` | integer | Thread-group ID; missing in old logs means `0`. |
-| `chain` | array | Ancestry links; missing in old logs means `[]`. Each link has `pid`, `comm`, `cmd`, and `user`. |
+| `chain` | array | Immutable creation-lineage links; missing in old logs means `[]`. Each link has `pid`, `comm`, `cmd`, and `user`; a retired ancestor's names may be empty, but its PID remains. |
 | `fs_error` | array, omitted | `FS_ERROR` only: `[negative errno, merged count]`. |
 
 `event_type` values are `ACCESS`, `MODIFY`, `CLOSE_WRITE`, `CLOSE_NOWRITE`, `OPEN`, `OPEN_EXEC`, `ATTRIB`, `CREATE`, `DELETE`, `DELETE_SELF`, `MOVED_FROM`, `MOVED_TO`, `MOVE_SELF`, `FS_ERROR`, and `RENAME`. `RENAME` is the kernel's fused rename bit and is not emitted as a record: the daemon expands it into `MOVED_FROM` and `MOVED_TO`. `FS_ERROR` is parsed but not requested on inode marks.

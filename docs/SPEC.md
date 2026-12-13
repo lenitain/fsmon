@@ -22,7 +22,7 @@ A recorded event is one JSON object per line:
 {"time":"2026-12-13T10:07:32.55244225Z","time_unix_us":1797156452552442,"event_type":"CREATE","path":"/var/www/index.html","pid":4242,"comm":"nginx","cmd":"nginx: worker process","group":"_global","user":"www-data","file_size":1024,"ppid":4200,"tgid":4242,"chain":[{"pid":4242,"comm":"nginx","cmd":"nginx: worker process","user":"www-data"},{"pid":4200,"comm":"nginx","cmd":"nginx: master process","user":"root"}]}
 ```
 
-`time` is RFC 3339 UTC, `time_unix_us` is the same instant as microseconds since the epoch, `chain` starts with the event process and walks current parents, and `fs_error` appears only on `FS_ERROR` records as `[negative errno, merged count]`. The field table, omission rules, and old-log defaults are in [Protocol](PROTOCOL.md#event-records).
+`time` is RFC 3339 UTC, `time_unix_us` is the same instant as microseconds since the epoch, `chain` starts with the event process and walks the immutable creation lineage, and `fs_error` appears only on `FS_ERROR` records as `[negative errno, merged count]`. An ancestor that exited after the fork remains in the chain while proc-tree retains its tombstone; `ppid` still reports the current parent, so the two can differ after reparenting. The field table, omission rules, and old-log defaults are in [Protocol](PROTOCOL.md#event-records).
 
 ### Event types
 
@@ -87,7 +87,7 @@ fsmon add _global --path /srv/data -r --max-depth 2 -s '>1MB'
 
 The path is expanded from `~`, cleaned, and canonicalized when it exists; a symlink is resolved to its target. A relative path is joined with the current directory. A path that does not exist is accepted and enters the daemon's pending set; it is monitored when it is created. The command prints `Entry added: <path>`.
 
-The store is written before the daemon is contacted. If the daemon returns a permanent error, `fsmon add` removes the new store entry again and reports the error; if the daemon is not running, or returns a transient error, the entry stays in the store and is picked up on the next daemon start. Re-adding the same `(path, cmd)` pair replaces its options; the daemon's log receives no new entry, only the changed mask.
+The store is written before the daemon is contacted. If the daemon returns a permanent error, `fsmon add` removes the new store entry again and reports the error; if the daemon is not running, or returns a transient error, the entry stays in the store and is picked up on the next daemon start. Re-adding the same `(path, cmd)` pair replaces its options; the daemon receives no new entry, only the changed mask, and applies the delta so a narrower replacement actually narrows the kernel mark.
 
 `fsmon add` rejects `--cmd fsmon` because the daemon discards its own events by PID, and rejects paths under `/proc/self`. A path that is the log directory, or a recursive path that contains the log directory, is rejected to prevent feedback. Adding a path already covered by a recursive entry, or a recursive path that contains an existing entry, prints a note but does not fail.
 
@@ -226,32 +226,38 @@ Each group has a `cmd` and a `paths` object keyed by absolute path. Per-path key
     ],
     "unprivileged": false,
     "dir_cache_misses": 0,
+    "reader_decoded": 0,
+    "events_dropped_no_path": 0,
+    "fanotify_overflows": 0,
+    "rename_sides_missing": 0,
+    "writer_lagged": 0,
+    "disk_dropped": 0,
     "factory_alive": true
   }
 }
 ```
 
-`fsmon health` prints the `SocketResponse::Health` enum, so the object sits under the `Health` key. `unprivileged: true` means the fanotify group is unprivileged and pids are degraded to `0`; `factory_alive` reports the factory subprocess; `dir_cache_misses` counts events dropped for lack of a path. The remaining fields are in [Protocol](PROTOCOL.md#healthinfo).
+`fsmon health` prints the `SocketResponse::Health` enum, so the object sits under the `Health` key. `unprivileged: true` means the fanotify group is unprivileged and pids are degraded to `0`; `factory_alive` reports the factory subprocess; `dir_cache_misses` counts path-cache lookup failures, while `events_dropped_no_path` counts the events actually lost to them. `fanotify_overflows` counts overflow records, each representing an unknown number of lost events. The remaining fields are in [Protocol](PROTOCOL.md#healthinfo).
 
 With `--metrics-interval N`, the daemon prints one line to stderr every N seconds:
 
 ```text
-[metrics] uptime=3600s rss=12.4MB caches(d/p/f)=1200/300/40 dirmiss=0 readers=2/2/0 subs=1 paths=3 pending=0 disk_buf=0 lost(rename/unparsed)=0/0 unpriv=false
+[metrics] uptime=3600s rss=12.4MB caches(d/p/f)=1200/300/40 dirmiss=0 readers=2/2/0 subs=1 paths=3 pending=0 disk_buf=0 decoded=120 lost(path/overflow/rename/side/unparsed)=0/0/0/0/0 writer_lost=0 disk_lost=0 unpriv=false
 ```
 
-`caches(d/p/f)` is directory handles, live process entries, and file sizes. `readers` is total, alive, and gave-up counts. `lost(rename/unparsed)` counts renames whose parent handles were both missing and info records fsmon could not interpret. `rss` is read from `/proc/self/statm`.
+`caches(d/p/f)` is directory handles, live process entries, and file sizes. `readers` is total, alive, and gave-up counts. `decoded` is raw events that produced a usable record. `lost(path/overflow/rename/side/unparsed)` is pathless drops, overflow records, renames with no placeable side, renames with one missing side, and unread info records. `writer_lost` and `disk_lost` are output records lost to broadcast lag and a full disk-retry buffer. `rss` is read from `/proc/self/statm`.
 
 ## Limits
 
-**A short-lived process can have empty `comm` and `cmd`.** The kernel emits a cn_proc `COMM` event when a process renames itself with `prctl(PR_SET_NAME)`, not on `exec`, so a process that spawns, execs, and exits between two drains has no tracker metadata. Its file event still carries `pid`; `tgid`, `ppid`, and `chain` depend on the fork event having reached the tracker before the record is published. The chain is captured at batch time and rebuilt after the second drain only for the same process generation: a fork that was already queued is included, an exit keeps the earlier chain, and a reused pid keeps the old generation's chain; a fork that never reached the tracker leaves the chain empty. `comm` and `cmd` fall back to `/proc`, which may already be gone. A named cmd group cannot match such a process because the match uses `comm`. Long-lived processes are covered by the bootstrap `/proc` scan and later `COMM` events. The kernel-side detail is in [Design](DESIGN.md#process-tracking).
+**A short-lived process can have empty `comm` and `cmd`.** The kernel emits a cn_proc `COMM` event when a process renames itself with `prctl(PR_SET_NAME)` or writes `/proc/<pid>/comm`, not on `exec`, so a process that spawns, execs, and exits between two drains has no tracker metadata. Its file event still carries `pid`; `tgid`, `ppid`, and `chain` depend on the fork event having reached the tracker before the record is published. The chain follows immutable creation lineage through retained tombstones and is rebuilt after the second drain only for the same process generation: a fork that was already queued is included, an exited ancestor stays visible while its tombstone is retained, and a pid reused after the reader took the event is left unattributable instead of inheriting the newer process. A fork that never reached the tracker leaves the chain empty. `comm` prefers a live `/proc` read, then tracker metadata, then the retired attribution snapshot; `cmd` falls back to `/proc`, which may already be gone. A named cmd group cannot match such a process because the match uses `comm`. Long-lived processes are covered by the bootstrap `/proc` scan and later `COMM` events. The kernel-side detail is in [Design](DESIGN.md#process-tracking).
 
-**An event whose path cannot be resolved is dropped.** fsmon deliberately does not request `CAP_DAC_READ_SEARCH`, so `open_by_handle_at` is unavailable and the resolver's syscall fallback is turned off. A directory handle missing from the cache means the event has no path, cannot match an entry, and is discarded. `dir_cache_misses` counts the loss.
+**An event whose path cannot be resolved is dropped.** fsmon deliberately does not request `CAP_DAC_READ_SEARCH`, so `open_by_handle_at` is unavailable and the resolver's syscall fallback is turned off. A directory handle missing from the cache means the event has no path, cannot match an entry, and is discarded. `dir_cache_misses` counts lookup failures; `events_dropped_no_path` counts the events, which can be fewer because one event may query more than one handle.
 
 **The daemon ignores its own events and one fixed path.** Events with the daemon's PID are skipped to prevent a log feedback loop. Events under `/var/log/fsmon` are skipped unconditionally, even when `logging.path` points somewhere else; the subscription path applies the same filter to `_global` subscribers.
 
-**A slow subscriber loses the oldest events.** The broadcast channel has a fixed capacity (`subscribe_buf`, default 4096). A subscriber that cannot keep up receives the newest events after the gap; when the event writer is the receiver that falls behind, it prints `EventLogWriter dropped <n> events (disk too slow)`.
+**A slow subscriber loses the oldest events.** The broadcast channel has a fixed capacity (`subscribe_buf`, default 4096). A subscriber that cannot keep up receives the newest events after the gap; when the event writer is the receiver that falls behind, it prints `EventLogWriter dropped <n> events (disk too slow)` and adds `n` to `writer_lagged`.
 
-**Fanotify queue overflow loses events at the kernel boundary.** A finite reader channel makes reader tasks block when the channel is full, so the kernel queue absorbs the backlog; when that queue overflows, the daemon prints `fanotify queue overflow - some events may have been lost` and continues.
+**Fanotify queue overflow loses events at the kernel boundary.** A finite reader channel makes reader tasks block when the channel is full, so the kernel queue absorbs the backlog; when that queue overflows, the reader counts the overflow record, prints `fanotify queue overflow - N overflow record(s); an unknown number of events were lost`, and continues. `fanotify_overflows` is an episode count, not an event count.
 
 **The log directory must not overlap a monitored path.** A recursive entry that contains the log directory, or an entry equal to it, is rejected at add time and at daemon startup. The check prevents the daemon from monitoring its own writes.
 

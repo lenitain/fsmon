@@ -68,8 +68,9 @@ bash perf/manual.sh
 | move.sh | 移动 30 个文件 | 捕获 30 条 MovedFrom + MovedTo |
 | recursive.sh | 2 层子目录创建文件 | 3 个文件全部捕获 |
 | stress.sh | 顺序修改 5000 个文件 | 捕获 5000 条 MODIFY |
+| attribution.sh | 长命 shell 与短命 rm 写入 | 长命进程归因字段接近 100%；短命进程只记录基线 |
 
-校验从 `events.jsonl` 读出记录，按 `event_type`、`path` 和 `group` 过滤。
+事件测试按 `event_type`、`path` 和 `group` 过滤。`attribution.sh` 额外统计 `pid/comm/cmd/ppid/tgid/chain` 的齐全率，以及 `chain[0].pid == tgid`。短命进程的 `comm/cmd` 缺失是已知边界，不作为硬失败。
 
 ## 设计原则
 

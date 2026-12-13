@@ -54,7 +54,7 @@ The daemon keeps no per-command state between connections. Paths and options liv
 2. Refuse to continue without a privileged group unless `FSMON_ALLOW_UNPRIVILEGED` is set to a value other than `0`. The error is a `PermanentStartupError`, which `cmd_daemon` maps to exit status 2.
 3. Create the cn_proc connector and initialize the process tracker from a one-shot `/proc` snapshot. A connector failure is a warning; the tracker keeps the snapshot and stops receiving lifecycle events.
 4. Fork the fanotify factory. The child inherits `CAP_SYS_ADMIN`; the parent keeps it only until the initial marks exist.
-5. Initialize fanotify: compute the union mask, partition entries into pending paths, set up inotify, create or reuse one group per `st_dev`, mark roots and recursive subtrees, and seed the directory-handle cache.
+5. Initialize fanotify: compute each path's mark mask, partition entries into pending paths, set up inotify, create or reuse one group per `st_dev`, mark roots and recursive subtrees, and seed the directory-handle cache.
 6. Create and chown the log directory, and run the startup disk-space check. This happens before privilege drop so the chown applies.
 7. Report the privilege state, then call `drop_privileges`.
 8. Print the startup summary, spawn readers and the event writer, register signal handlers and the inotify/proc connector `AsyncFd`s, and send `READY=1` to systemd.
@@ -81,7 +81,7 @@ The group's unprivileged flag is stored on the group object, not on the process 
 
 The factory's request is a fixed `FactoryRequest { kind, flags, mark_flags, count, mask }` plus ancillary file descriptors. `KIND_CREATE_GROUP` carries one directory fd and returns the new fanotify fd; `KIND_MARK` carries one fanotify fd plus up to 63 directory fds and returns the first errno. No path string, JSON, or event stream crosses the socket. `MAX_FDS` is 64.
 
-The parent-side handle exposes `create_group_and_mark`, `add_marks`, and `remove_marks`. The mark anchor is fixed to inode marks: a mount or filesystem mark would cache a different `EventFsid` on btrfs, making the handle cache key disagree with the event the kernel reports. All methods take `&self` and serialize on an internal mutex.
+The parent-side handle exposes `create_group_and_mark`, `add_marks`, and `remove_marks`. The mark anchor is fixed to inode marks: a mount or filesystem mark would cache a different `EventFsid` on btrfs, making the handle cache key disagree with the event the kernel reports. `remove_marks` takes the mask bits to remove; the kernel rejects an empty `FAN_MARK_REMOVE` with `EINVAL`, so removing a whole mark passes its full current mask, and a subset leaves the other bits in place. All methods take `&self` and serialize on an internal mutex.
 
 The factory's capability set depends on how the daemon was started. Under the systemd unit, `CapabilityBoundingSet=CAP_SYS_ADMIN` leaves the child with that one capability. Under `sudo fsmon daemon`, the child inherits root's full permitted and effective sets; the seccomp allowlist, not a capability drop, is what limits it to the eight fanotify and socket syscalls. The parent drops every capability in both cases.
 
@@ -98,7 +98,7 @@ Under the hardened systemd unit the process already runs as the target user with
 
 ### Capabilities deliberately absent
 
-`CAP_DAC_READ_SEARCH` is not requested. It would only serve the `open_by_handle_at` path-resolution fallback, which fsmon does not use: directory handles are pre-cached through the unprivileged `name_to_handle_at`, and the resolver's fallback is turned off. Delegating `CAP_DAC_READ_SEARCH` would create a file-read oracle. A handle missing from the cache is a dropped event, counted as `dir_cache_misses`.
+`CAP_DAC_READ_SEARCH` is not requested. It would only serve the `open_by_handle_at` path-resolution fallback, which fsmon does not use: directory handles are pre-cached through the unprivileged `name_to_handle_at`, and the resolver's fallback is turned off. Delegating `CAP_DAC_READ_SEARCH` would create a file-read oracle. A handle missing from the cache means the event has no path; `dir_cache_misses` counts the lookups and `events_dropped_no_path` counts the events.
 
 `FAN_UNLIMITED_QUEUE` is never set. It would remove kernel-side backpressure and trade dropped events for unbounded memory growth. `FAN_UNLIMITED_MARKS` is set only when the process actually holds `CAP_SYS_ADMIN`; it lifts the per-UID mark cap that otherwise applies even to root.
 
@@ -114,18 +114,20 @@ The factory is in [factory.rs]; the capability and uid drops are in [privileges.
 
 The kernel refuses to place marks from two filesystems in one fanotify group (`EXDEV`). `FsGroup` therefore has one fd per `st_dev`, stored in a `SlotMap` so removing one group does not invalidate the keys of the others. `path_to_group` maps each monitored path to its group, and `ref_count` counts the marks that keep a group alive.
 
-`init_fanotify` computes one union mask over all entries, then walks the canonical root paths:
+`init_fanotify` computes a mark mask per configured path — the union of that path's cmd groups' output types plus the structural events the mark tree needs — then walks the canonical root paths:
 
 - for a new `st_dev`, ask the factory for a group and an inode mark on the root;
 - for an existing `st_dev`, reuse the fd and add an inode mark on the new root;
 - increment `ref_count` for every root that shares the group;
 - for a recursive root, run `mark_recursive_with_depth`.
 
+Marks are per inode, so the kernel applies a path's own mask to its own directory. A `-t all` entry no longer forces every other path to receive every event type. Recursive marks always request `CREATE`/`MOVED_TO` (unless the fused `FAN_RENAME` form makes `MOVED_TO` illegal) plus `DELETE_SELF`/`MOVE_SELF`; output filtering remains per entry. When two roots cover the same inode, the kernel's mark is the union of their masks, which is the correct scope for both.
+
 Group init flags are `FAN_CLOEXEC | FAN_NONBLOCK | FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_REPORT_DIR_FID | FAN_REPORT_NAME`, plus `FAN_UNLIMITED_MARKS` when privileged. `FAN_CLASS_NOTIF` keeps fsmon a notification consumer; it never holds an operation waiting for a decision.
 
 ### Mark walk
 
-`mark_recursive_with_depth` is an iterative BFS from the root. Depth 0 is the root, which the caller has already marked; depth 1 and below are marked through the factory. `max_depth` stops the walk when `depth > max`, so `0` marks only the root and `None` has no limit.
+`mark_recursive_with_depth` is an iterative BFS from the root. Depth 0 is the root, which the caller has already marked; depth 1 and below are marked through the factory. `max_depth` stops the walk when `depth > max`, so `0` marks only the root and `None` has no limit. For a newly created subdirectory, the remaining limit is computed relative to each matching root (`max_depth - depth(new_dir, root)`), and output filtering checks the depth against that root's own limit.
 
 The walk opens each directory with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, skips symlinks in the entry list, and caches the directory handle from the open fd before descending. That cache is what later resolves rename records, which carry parent-directory handles rather than paths. Mark requests are batched up to 63 directory fds per factory round-trip and flushed when the BFS reaches a new depth, so a narrow deep tree does not hold every mark until the end.
 
@@ -141,9 +143,9 @@ The inotify watches are not an event source for output. They exist to notice new
 
 ### Live add and remove
 
-`add_path` resolves the path with `canonicalize` when it exists and computes its `st_dev`. It reuses an existing group on the same device, otherwise asks the factory for a new group, and marks the root plus the recursive subtree. A new group gets a reader task. The entry is appended to `monitored_entries`; the same path under a second cmd group only updates the stored entry list and the union mask, because the inode mark already exists.
+`add_path` resolves the path with `canonicalize` when it exists and computes its `st_dev`. It reuses an existing group on the same device, otherwise asks the factory for a new group, and marks the root plus the recursive subtree with the union of that path's output types and the structural events `CREATE`/`MOVED_TO`/`DELETE_SELF`/`MOVE_SELF`. A new group gets a reader task. Adding or replacing a cmd group for an existing path compares the pre-change owner snapshot with the entries that remain, computes the union over explicit paths, recursive ancestors, and temporary parent marks, and applies only the difference; a recursive entry's existing subtree is walked so a new type reaches descendants and a removed type stops there. Different paths keep different marks, so one `-t all` entry no longer broadens every other path.
 
-`remove_path` removes the `(path, cmd)` entries from `monitored_entries`. If other cmd groups remain for the path, it re-marks the root with the union of their masks. If none remain, it removes the inode mark, decrements `ref_count`, removes the group when the count reaches zero, and drops the `path_to_group` entry. Removing one cmd group therefore does not disturb the fanotify state used by the others.
+`remove_path` removes the matching `(path, cmd)` entries from `monitored_entries`. It applies the same owner-union delta to the path's inode and, when the removed entry is recursive, walks its marked descendants. A nested path therefore drops only its own bits and leaves an ancestor's coverage intact. When no owner wants the inode, the delta is the full old mask, including `FAN_ONDIR`/`FAN_EVENT_ON_CHILD`, and the kernel destroys the mark. `ref_count` and `path_to_group` are dropped only after the last cmd group for the path leaves; a pending entry for the same path keeps its temporary parent mark until the target is active or no longer watched. `fsmon remove _global` matches the global group, whose internal cmd is `None`.
 
 Group creation and the mark walk are in [init.rs] and [mark walk]; live add/remove and pending paths are in [live_path.rs] and [dir_watcher.rs].
 
@@ -153,7 +155,9 @@ Group creation and the mark walk are in [init.rs] and [mark walk]; live add/remo
 
 `spawn_fd_reader` duplicates the group fd, registers it with tokio's `AsyncFd`, and starts one reader per filesystem group. The reader allocates a buffer of `buffer_size` bytes, calls `read_fid_events_cached`, and sends the resulting `DecodedEvent` batch to the main loop.
 
-`read_fid_events_cached` reads a batch, resolves each event against `DirCache`, and drops any event whose path cannot be resolved. The path store is keyed by `(EventFsid, handle)`, so a handle from one filesystem cannot answer for another. A hit hands the `Path` to the resolver's closure while the entry guard is held; a miss increments the cache's counter. The resolver's syscall fallback is disabled, so a miss is a drop rather than an `open_by_handle_at` call.
+`read_fid_events_cached` reads a batch, resolves each event against `DirCache`, and returns a `DecodedBatch`: the usable events plus reader-side accounting. The path store is keyed by `(EventFsid, handle)`, so a handle from one filesystem cannot answer for another. A hit hands the `Path` to the resolver's closure while the entry guard is held; a miss increments the cache's counter. The resolver's syscall fallback is disabled, so a miss is a drop rather than an `open_by_handle_at` call.
+
+The reader counts, before the path requirement, `FAN_Q_OVERFLOW` records (`overflow_events`), events with no recoverable path (`dropped_no_path`), renames with no placeable side (`rename_unresolved`), and renames with exactly one side missing (`rename_sides_missing`). A target-only rename keeps the target path so the processor can expand the half that resolved; the fused event is no longer discarded because its source parent is unknown.
 
 The reader-to-main channel is unbounded unless `channel_capacity` is a positive number. A bounded channel makes a reader wait when the main loop falls behind; the kernel's fanotify queue is the final backstop and reports `FAN_Q_OVERFLOW` as a warning when it overflows. `channel_capacity = 0` is treated as unbounded.
 
@@ -178,19 +182,19 @@ On an event batch, the order is deliberate:
 1. drain proc events before processing, so a fork/exec that happened before the file event is in the tracker;
 2. `process_event_batch`, which expands renames, matches entries, and builds candidate records;
 3. drain proc events again, because the process may have exited between the first drain and the record construction;
-4. `patch_pending_events`, which fills missing `comm`, `cmd`, `ppid`, and `tgid` from the tracker and `/proc`, and rebuilds the chain for the same process generation;
+4. `patch_pending_events`, which fills missing `comm`, `cmd`, `ppid`, and `tgid` from the tracker, the retired attribution snapshot, and `/proc`, and rebuilds the chain for the same process generation;
 5. publish the records to the broadcast stream;
 6. `check_pending`, which retries pending paths.
 
-The second drain catches fork/exec/exit messages that were already queued when the file event arrived. A `PendingEvent` is held until both drains have run, so `ppid` and `tgid` can be filled from a fork the first drain missed. The ancestry chain is captured during batch processing, then rebuilt after the second drain only while the process is still the same generation (the batch-time `ProcessKey` must still be current): a late fork is added, a process that exited keeps the chain captured at batch time, and a reused pid keeps the old generation's chain.
+The second drain catches fork/exec/exit messages that were already queued when the file event arrived. A `PendingEvent` is held until both drains have run, so `ppid` and `tgid` can be filled from a fork the first drain missed. The ancestry chain is built from proc-tree's immutable creation lineage, which can cross retained tombstones; it is rebuilt after the second drain only while the process is still the same generation (the batch-time `ProcessKey` must still be current) and that generation was born no later than the reader's `CLOCK_MONOTONIC` read time. A late fork that existed at the read is added; a process that exited keeps the chain captured at batch time; a pid reused after the read keeps the old generation's chain or leaves the record unattributable.
 
 ### Batch processing
 
-`process_event_batch` starts by splitting every `FAN_RENAME` into its two sides. The reader resolved both paths while it held the handles; the main loop only sees paths. A side whose parent handle was missing is `None` and is skipped. A rename with neither side is counted in `events_unresolved_rename` and dropped. `FAN_RENAME` is removed from each half's mask and replaced with `FAN_MOVED_FROM` or `FAN_MOVED_TO`.
+`process_event_batch` starts by splitting every `FAN_RENAME` into its two sides. The reader resolved both paths while it held the handles; the main loop only sees paths (or the target path for a target-only rename). A side whose parent handle was missing is `None` and is skipped. A rename with neither side was already counted by the reader as `rename_unresolved` and dropped before this point. `FAN_RENAME` is removed from each half's mask and replaced with `FAN_MOVED_FROM` or `FAN_MOVED_TO`.
 
 For each raw event:
 
-- `FAN_Q_OVERFLOW` prints the overflow warning and is not recorded; `unparsed` info records are counted and logged in debug mode.
+- `FAN_Q_OVERFLOW` is counted by the reader (it has no path and cannot reach this loop); `unparsed` info records are counted and logged in debug mode.
 - `mask_to_event_types` turns the kernel mask into one or more fsmon types; one kernel event can carry several types.
 - A canonical root that receives `DELETE_SELF`, `MOVED_FROM`, or `DELETE` is recorded before cleanup, then `handle_canonical_root_deleted` removes it. Matching is on the final path component, because a root moved out of the tree no longer has a watched prefix; a same-named path elsewhere is treated as a match, a safe over-approximation for a destructive event.
 - Events with the daemon's PID are skipped. Events under `/var/log/fsmon` are skipped.
@@ -204,8 +208,8 @@ For a named cmd group, `matches_process_tree` looks up the event PID in `Process
 
 - `pid` is the absolute value of the kernel's signed pid.
 - `group` is the cmd group that matched the entry: `_global` or a named group.
-- `ppid`/`tgid` come from the tracker; `comm` from tracker metadata, falling back to `/proc`; `cmd` from `/proc/<pid>/cmdline`; `user` from `/proc` metadata, falling back to the file owner.
-- `chain` is built for named cmd groups, and for `_global` when `[daemon].chain_global` is true (the default). It is captured when the record is created, together with the process generation's `ProcessKey`. `patch_pending_events` rebuilds it after the second drain only when `current(tgid)` is that same key (or the key was absent, meaning the fork arrived late). A different key means the pid was reused, so the old generation's chain is kept. `build_chain` walks `AncestorMode::CurrentParent` from the event process, includes the process itself, and stops at the tracked root, a cycle, or missing history. Each link reads `comm` from metadata and `cmd` from `/proc` on demand.
+- `ppid`/`tgid` come from the resolved generation: `current(tgid)` unless that generation was born after the reader's event read time, in which case the retired `KnownExited` generation is used when available. `comm`/`cmd`/`user` start from the `AttributionStore` snapshot for that generation, then tracker metadata for `comm`/`user`, then `/proc` for the freshest `comm`/uid and for `cmdline`; `user` falls back to the file owner. A rejected generation (a pid reused after the read) skips `/proc/<pid>`, because that path now names the newer process.
+- `chain` is built for named cmd groups, and for `_global` when `[daemon].chain_global` is true (the default). It is captured when the record is created, together with the process generation's `ProcessKey`. `patch_pending_events` rebuilds it after the second drain only when `current(tgid)` is that same key (or the key was absent, meaning a fork that existed at the read arrived late), and only when that generation's `born_ts` is no later than the event's read time. A different key or a generation born after the read means the pid was reused, so the old chain is kept or the record stays unattributable. `build_chain` walks proc-tree's `lineage_chain` from the event process: the immutable creation chain, including retired ancestors whose tombstones are still retained. Each link keeps its PID even when no attribution snapshot exists; `comm`/`user` come from fsmon's `AttributionStore` first, then live tracker metadata, and `comm` for a live nameless ancestor from `/proc`; `cmd` comes from `/proc` for a live link or the attribution snapshot for a retired one.
 - `file_size` uses the per-path size cache as described in [Specification](SPEC.md#file-size).
 
 ### Broadcast and logging
@@ -230,11 +234,11 @@ Initialization is one shot: `scan_once` reads `/proc`, `BootstrapBuilder` builds
 
 Each cn_proc message carries a per-CPU sequence. `EventMapper` remembers the last sequence per CPU and reports a gap as `SourceHealth::Gapped` when the next sequence jumps. A netlink overrun reports `SourceHealth::Overrun` and prints a warning. Both record a continuity gap; the tracker continues from the next event. Fork events carry the full TID/TGID four-tuple; `ProcessKey` generations keep a reused pid from inheriting the old process's metadata.
 
-`comm` is the only identity field the event stream carries. The kernel calls the `comm` connector only from the `PR_SET_NAME` branch of `kernel/sys.c`, not from `exec`, so an exec does not produce a `COMM` event. A process that lives long enough is covered by the bootstrap snapshot and later reads of `/proc`; a process that spawns and exits between drains can have no `comm` and no `cmd`. Its file event still carries `pid`; `tgid` and `ppid` are filled from the tracker when its fork event has arrived. `chain` is captured at batch time and rebuilt after the second drain only for the same process generation, so a fork that was already queued is included, an exit keeps the earlier chain, and a reused pid keeps the old chain; a fork that never reached the tracker leaves the chain empty.
+`comm` is the only identity field the event stream carries. The kernel calls the `comm` connector only from the `PR_SET_NAME` branch of `kernel/sys.c` and from writes to `/proc/<pid>/comm`, not from fork or exec. A process that lives long enough is covered by the bootstrap snapshot and later reads of `/proc`; a process that spawns and exits between drains can have no `comm` and no `cmd`. Its file event still carries `pid`; `tgid` and `ppid` are filled from the generation the event can belong to. The record-level `comm` prefers the live `/proc` value, so an exec is reflected even without a COMM event. On `ImageChanged`, fsmon clears the tracker's pre-exec metadata together with the `AttributionStore` entry, so the chain cannot present the old image under the current one, then reads `/proc` once for the new image's `comm` and `cmd`; a `COMM` message parsed before an exec in the same netlink read is dropped. A retired generation keeps its `AttributionStore` snapshot, and `get_proc_info` and `patch_pending_events` read it when `current(tgid)` is gone. The reader stamps `CLOCK_MONOTONIC` on every decoded event; if the pid's current generation was born after that instant, the event is left unattributable instead of inheriting the newer process. `chain` follows the immutable creation lineage through retained tombstones and is rebuilt after the second drain only for the same process generation that existed at the read, so a queued fork is included, an exited ancestor remains visible while its tombstone is retained, and a reused pid keeps the old chain or leaves it empty.
 
 `cmd` and `user` are always read on demand: `cmd` from `/proc/<pid>/cmdline`, `user` from `/proc` metadata with the file owner as fallback. A `cmd` value can contain arguments; a cmd-group match uses `comm`.
 
-The tracker bridge is in [proc_cache.rs]; process-info and chain construction are in [utils.rs].
+The tracker bridge is in [proc_cache.rs]; process-info and chain construction are in [utils.rs]; the generation-keyed presentation snapshots that survive retirement are in [attribution.rs].
 
 ## Control plane
 
@@ -283,13 +287,14 @@ The socket types are in [socket.rs]; dispatch and subscription are in [socket_ha
 | `fanotify_init` or a root mark fails | Warning for that path; daemon continues with the groups it could create. |
 | No entries and no pending paths | Daemon stays up, prints `No entries configured`, and accepts socket commands. |
 | Reader task exits | Allowed 3 spawns in 60 seconds (initial plus two restarts); then `gave_up` and `health` reports the group dead. |
-| Fanotify queue overflow | `[WARNING] fanotify queue overflow - some events may have been lost`; processing continues. |
-| Directory handle miss | Event dropped; `dir_cache_misses` increments. |
+| Fanotify queue overflow | `[WARNING] fanotify queue overflow - N overflow record(s); an unknown number of events were lost`; `fanotify_overflows` increments. |
+| Directory handle miss | Event dropped; `dir_cache_misses` and `events_dropped_no_path` increment. |
 | Rename with neither side resolved | Event dropped; `events_unresolved_rename` increments. |
+| Rename with one side missing | The resolved half is recorded; `rename_sides_missing` increments. |
 | Proc connector cannot be created | Warning; tracker keeps the `/proc` baseline; no lifecycle updates. |
 | Proc connector gap or overrun | An overrun prints a warning; both record a continuity gap; tracking continues. |
-| Disk write failure | Up to 10,000 events buffered; retry every 10 seconds; `disk_buf` reports the queue; a full queue drops new events. |
-| Broadcast receiver lag | `EventLogWriter` prints the dropped count; a subscriber receives the newer records. |
+| Disk write failure | Up to 10,000 events buffered; retry every 10 seconds; `disk_buf` reports the queue; a full queue drops new events and `disk_dropped` counts them. |
+| Broadcast receiver lag | `EventLogWriter` prints the dropped count and `writer_lagged` counts it; a subscriber receives the newer records. |
 | Invalid socket JSON | `{"Err":{"Transient":"Invalid command: ..."}}`; connection closes. |
 
 ## Decisions
@@ -312,17 +317,17 @@ Configuration is read once at daemon start. `SIGHUP` reloads the store because e
 
 Events go to one stream. The record carries `group`, and consumers use `jq`, a collector, or `logrotate` for selection and retention. Keeping the routing key in the record makes the stream self-describing; one file per group would make fsmon own an index and a query contract again.
 
-The ancestry chain is captured at batch time and rebuilt after the second proc drain for named groups and, by default, for `_global`, but only while the process is still the same generation. Capturing early keeps the chain of a process that exits; rebuilding late lets a fork that was already queued appear. The `ProcessKey` comparison keeps a reused pid from taking over the old record. `[daemon].chain_global = false` trades that detail for fewer `/proc` reads on high-volume global watches.
+The ancestry chain follows immutable creation lineage, not the mutable current-parent edge. proc-tree's tombstones keep the creation-parent link after a process exits, so a child's chain still reaches an ancestor that died after the fork. The chain is rebuilt after the second proc drain for named groups and, by default, for `_global`, but only while the process is still the same generation and that generation was born no later than the reader's event read time. Rebuilding late lets a fork that was already queued appear; the `ProcessKey` and read-time checks keep a reused pid from taking over the old record. `ppid` continues to report the current parent, so it can differ from `chain[1]` after reparenting. `[daemon].chain_global = false` trades that detail for fewer `/proc` reads on high-volume global watches.
 
 ## Boundaries
 
 - Linux only. The daemon uses fanotify FID marks, inotify, cn_proc, and Linux capability syscalls; there is no inotify-only fallback and no non-Linux build.
 - `FAN_FS_ERROR` is parsed but not requested. fsmon uses inode marks, and the kernel accepts the error flag only on filesystem marks.
 - Event order is the order the main loop processes batches. Readers run concurrently per filesystem group, so there is no global total order across filesystems.
-- Lost events are not replayed. Kernel queue overflow, a missing directory handle, an unresolved rename, and a lagging receiver all lose records; `dir_cache_misses` counts handle misses, `events_unresolved_rename` counts renames with no placeable side, the queue prints a warning, and the event writer prints its own lag count. A subscriber that lags sees the newer records without a counter.
+- Lost events are not replayed. The reader counts `fanotify_overflows`, `events_dropped_no_path`, `events_unresolved_rename`, and `rename_sides_missing`; the writer counts `writer_lagged` and `disk_dropped`. `fanotify_overflows` is an episode count: the kernel does not report how many events each overflow discarded, so a runtime loss percentage is a lower bound, not an exact rate. A subscriber that lags sees the newer records without a counter.
 - The socket has no authentication or version field. Filesystem permissions on the runtime directory are the access boundary; any process that can reach the socket can add, remove, list, or subscribe.
 - The daemon appends to one `events.jsonl`; it does not rotate or delete. The writer follows a rename-based rotation and recreates a deleted file, but retention belongs to `logrotate`, `systemd-tmpfiles`, or another consumer.
-- A short-lived process may have empty `comm` and `cmd`, and a named cmd group cannot match it. `pid` remains in the event; `tgid`, `ppid`, and `chain` depend on the fork event's arrival. The chain is captured at batch time and rebuilt after the second drain for the same generation, so a queued fork is included and an exit keeps the earlier chain; a fork that never reached the tracker is not.
+- A short-lived process may have empty `comm` and `cmd`, and a named cmd group cannot match it. `pid` remains in the event; `tgid`, `ppid`, and `chain` depend on the fork event's arrival. The chain follows creation lineage through retained tombstones and is rebuilt after the second drain for the same generation, so a queued fork is included and an exited ancestor remains visible while history retention allows; a fork that never reached the tracker is not.
 
 [daemon.rs]: ../src/bin/fsmon/commands/daemon.rs#L23
 [monitor.rs]: ../src/common/monitor.rs#L413
@@ -336,7 +341,8 @@ The ancestry chain is captured at batch time and rebuilt after the second proc d
 [event decoding]: ../src/common/fid_parser.rs#L192
 [events.rs]: ../src/common/monitor/events.rs#L88
 [file_writer.rs]: ../src/common/monitor/file_writer.rs#L78
-[proc_cache.rs]: ../src/common/proc_cache.rs#L57
-[utils.rs]: ../src/common/utils.rs#L78
+[proc_cache.rs]: ../src/common/proc_cache.rs#L59
+[utils.rs]: ../src/common/utils.rs#L55
+[attribution.rs]: ../src/common/attribution.rs
 [socket.rs]: ../src/common/socket.rs#L37
 [socket_handler.rs]: ../src/common/monitor/socket_handler.rs#L115
