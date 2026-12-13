@@ -9,7 +9,7 @@ fsmon records one JSONL event per filesystem change into a single **events strea
 | `remove` | `r` | Remove a path or a cmd group. |
 | `monitored` | `m` | List the store. |
 | `health` | `h` | Read the running daemon's health. |
-| `init` | `i` | Create the config file, service unit, or completions. |
+| `init` | `i` | Create the config file or service unit. |
 | `cd` | none | Open a subshell in a fsmon directory. |
 
 ## Events
@@ -104,7 +104,7 @@ With `--path`, each removal is also sent to the running daemon. Without `--path`
 
 ### Listing entries
 
-`fsmon monitored` reads the store, not the daemon's runtime state, and prints each group with its paths and options. `fsmon monitored -p` prints only paths, one per line, for shell completion. A path added through a raw socket `Add` command is visible to `List` but not to `fsmon monitored` until it is persisted.
+`fsmon monitored` reads the store, not the daemon's runtime state, and prints each group with its paths and options. `fsmon monitored -p` prints only the monitored paths, one per line. A path added through a raw socket `Add` command is visible to `List` but not to `fsmon monitored` until it is persisted.
 
 ### Opening directories
 

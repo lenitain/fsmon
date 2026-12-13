@@ -57,10 +57,7 @@ pub fn run(command: crate::Commands) -> Result<()> {
         Add(args) => cmd_add(args),
         Remove { cmd, path } => cmd_remove(cmd, path),
         Monitored { paths_only } => cmd_monitored(paths_only),
-        Init {
-            service,
-            completions,
-        } => cmd_init(service, completions),
+        Init { service } => cmd_init(service),
         Cd {
             monitored, config, ..
         } => cmd_cd(init_cd::CdTarget::from_args(monitored, config)),

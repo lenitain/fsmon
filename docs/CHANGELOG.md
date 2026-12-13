@@ -89,6 +89,11 @@ policy; the release number is left for the release commit.
 - **`[logging].local_time` and `daemon --logging-local-time`.** `time` is always
   RFC 3339 UTC. Presentation is the consumer's job.
 - **The `timefilter` and `tempfile` runtime dependencies.**
+- **`fsmon init --completions` / `init -c` and the bundled shell integration.**
+  The man pages, bash/fish/zsh/nushell completion scripts, and the
+  `clap_complete`, `clap_complete_nushell`, and `clap_mangen` dependencies are
+  gone. `fsmon monitored -p` remains available for scripts and custom
+  completions.
 
 ### Changed
 

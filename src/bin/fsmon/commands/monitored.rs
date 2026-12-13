@@ -3,7 +3,7 @@ use fsmon::common::config::Config;
 use fsmon::common::monitored::{CMD_GLOBAL, Monitored};
 
 /// List all monitored paths with their configuration.
-/// With `paths_only`, output one path per line (for shell completion use).
+/// With `paths_only`, print one path per line.
 pub fn cmd_monitored(paths_only: bool) -> Result<()> {
     let mut cfg = Config::load()?;
     cfg.resolve_paths()?;
