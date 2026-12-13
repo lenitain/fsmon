@@ -57,14 +57,13 @@ The daemon validates the path against the `/proc/self` blocklist, rejects a path
 ### Subscribe
 
 ```json
-{"Subscribe":{"types":["CREATE","DELETE"],"track_cmd":"nginx","local_time":true}}
+{"Subscribe":{"types":["CREATE","DELETE"],"track_cmd":"nginx"}}
 ```
 
 | Field | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `types` | array of strings | no | Keep only these event types. Absent means all types. Invalid names are ignored; if no valid name remains, no events match. |
-| `track_cmd` | string | no | Filter by cmd group: `"_global"` keeps records whose `chain` is empty; any other value keeps records whose chain contains a link with that `comm`. Absent keeps all records. |
-| `local_time` | boolean | no | Override the daemon's local-time setting for this connection. |
+| `track_cmd` | string | no | Keep records whose `group` equals this value. `"_global"` keeps the global group; a named value keeps that group. Absent keeps all records. |
 
 `Subscribe` is the only command whose connection stays open. The server first writes a bare `"Ok"` line, then one JSONL event per line until the client disconnects or the daemon stops. There is no replay: the subscription starts at the current point in the broadcast stream, and a subscriber that falls behind loses the oldest events.
 
@@ -141,16 +140,18 @@ A malformed command produces a transient error before any command runs:
 
 ## Event records
 
-Subscribers receive the same `FileEvent` shape that the log writer writes. Event construction is in [Design](DESIGN.md#event-pipeline); user-visible limits are in [Specification](SPEC.md#limits); this table defines the wire names and types.
+Subscribers receive the same `FileEvent` shape that the event writer writes to `events.jsonl`. Event construction is in [Design](DESIGN.md#event-pipeline); user-visible limits are in [Specification](SPEC.md#limits); this table defines the wire names and types.
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `time` | string | RFC 3339. UTC with `Z`, or local with an offset when local time is enabled. |
+| `time` | string | RFC 3339 UTC with `Z`. |
+| `time_unix_us` | integer | Microseconds since the Unix epoch. Missing in records written before this field existed. |
 | `event_type` | string | One of the values below. |
 | `path` | string | Absolute path. |
 | `pid` | integer | Causing process; `0` when attribution is degraded. |
 | `comm` | string | Process name, possibly empty. |
 | `cmd` | string | Command line, possibly empty. |
+| `group` | string | Cmd group that routed the record: `_global` or a named group. Missing in old records means `_global`. |
 | `user` | string | User name, or the file owner when the process is gone. |
 | `file_size` | integer | Size at recording time, possibly `0` when unknown. |
 | `ppid` | integer | Parent thread-group ID; missing in old logs means `0`. |
@@ -160,7 +161,7 @@ Subscribers receive the same `FileEvent` shape that the log writer writes. Event
 
 `event_type` values are `ACCESS`, `MODIFY`, `CLOSE_WRITE`, `CLOSE_NOWRITE`, `OPEN`, `OPEN_EXEC`, `ATTRIB`, `CREATE`, `DELETE`, `DELETE_SELF`, `MOVED_FROM`, `MOVED_TO`, `MOVE_SELF`, `FS_ERROR`, and `RENAME`. `RENAME` is the kernel's fused rename bit and is not emitted as a record: the daemon expands it into `MOVED_FROM` and `MOVED_TO`. `FS_ERROR` is parsed but not requested on inode marks.
 
-A subscription filter by type compares `event_type` after that expansion. Selecting `RENAME` in `Subscribe.types` therefore matches no delivered record for the same reason it matches none in `query`.
+A subscription filter by type compares `event_type` after that expansion. Selecting `RENAME` in `Subscribe.types` therefore matches no delivered record.
 
 ## Command effects
 

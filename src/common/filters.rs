@@ -166,6 +166,8 @@ mod tests {
     fn make_event(path: &str, event_type: EventType, pid: u32, size: u64) -> FileEvent {
         FileEvent {
             time: Timestamp::now(),
+            time_unix_us: 0,
+            group: "_global".into(),
             event_type,
             path: PathBuf::from(path),
             pid,

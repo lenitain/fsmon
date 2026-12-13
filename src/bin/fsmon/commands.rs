@@ -4,23 +4,17 @@ use fsmon::common::monitored::PathEntry;
 use std::path::PathBuf;
 
 mod add;
-mod changes;
-mod clean;
 mod daemon;
 mod health;
 mod init_cd;
 mod monitored;
-mod query;
 mod remove;
 
 pub use add::cmd_add;
-pub use changes::cmd_changes;
-pub use clean::cmd_clean;
 pub use daemon::{DaemonOptions, cmd_daemon};
 pub use health::cmd_health;
 pub use init_cd::{cmd_cd, cmd_init};
 pub use monitored::cmd_monitored;
-pub use query::cmd_query;
 pub use remove::cmd_remove;
 
 /// Top-level dispatch: match command enum and call the corresponding handler.
@@ -37,7 +31,6 @@ pub fn run(command: crate::Commands) -> Result<()> {
             cache_channel,
             cache_subscribe,
             logging_disk_free,
-            logging_local_time,
             metrics_interval,
             watchdog_interval,
             watchdog_multiplier,
@@ -55,7 +48,6 @@ pub fn run(command: crate::Commands) -> Result<()> {
                 debug,
                 cli_cache,
                 disk_min_free: logging_disk_free,
-                local_time: logging_local_time,
                 metrics_interval,
                 watchdog_interval,
                 watchdog_multiplier,
@@ -65,9 +57,6 @@ pub fn run(command: crate::Commands) -> Result<()> {
         Add(args) => cmd_add(args),
         Remove { cmd, path } => cmd_remove(cmd, path),
         Monitored { paths_only } => cmd_monitored(paths_only),
-        Query(args) => cmd_query(args).await_(),
-        Changes(args) => cmd_changes(args).await_(),
-        Clean(args) => cmd_clean(args).await_(),
         Init {
             service,
             completions,

@@ -377,6 +377,8 @@ fn test_delete_self_canonical_root_is_recorded() {
 fn make_event(path: &str, event_type: EventType, pid: u32, size: u64) -> FileEvent {
     FileEvent {
         time: Timestamp::now(),
+        time_unix_us: 0,
+        group: "_global".into(),
         event_type,
         path: PathBuf::from(path),
         pid,
@@ -599,64 +601,6 @@ fn test_monitor_run_captures_events() {
 
 // ---- Subscribe tests ----
 
-#[test]
-fn test_chains_contain_exact() {
-    use crate::common::ChainLink;
-    let chain = vec![
-        ChainLink {
-            pid: 100,
-            comm: "bash".into(),
-            cmd: "bash".into(),
-            user: "root".into(),
-        },
-        ChainLink {
-            pid: 200,
-            comm: "myapp".into(),
-            cmd: "myapp --flag".into(),
-            user: "root".into(),
-        },
-    ];
-    assert!(chains_contain(&chain, "myapp"));
-}
-
-#[test]
-fn test_chains_contain_not_found() {
-    use crate::common::ChainLink;
-    let chain = vec![
-        ChainLink {
-            pid: 100,
-            comm: "bash".into(),
-            cmd: "bash".into(),
-            user: "root".into(),
-        },
-        ChainLink {
-            pid: 200,
-            comm: "other".into(),
-            cmd: "other".into(),
-            user: "root".into(),
-        },
-    ];
-    assert!(!chains_contain(&chain, "myapp"));
-}
-
-#[test]
-fn test_chains_contain_empty_chain() {
-    let empty: Vec<crate::common::ChainLink> = vec![];
-    assert!(!chains_contain(&empty, "myapp"));
-}
-
-#[test]
-fn test_chains_contain_partial_name_not_match() {
-    use crate::common::ChainLink;
-    let chain = vec![ChainLink {
-        pid: 200,
-        comm: "myapp-backup".into(),
-        cmd: "myapp-backup".into(),
-        user: "root".into(),
-    }];
-    assert!(!chains_contain(&chain, "myapp"));
-}
-
 #[tokio::test]
 async fn test_subscriber_task_receives_events() {
     use crate::common::ChainLink;
@@ -664,6 +608,8 @@ async fn test_subscriber_task_receives_events() {
     let mut rx2 = tx.subscribe();
     let event = FileEvent {
         time: Timestamp::now(),
+        time_unix_us: 0,
+        group: "_global".into(),
         event_type: EventType::Create,
         path: PathBuf::from("/tmp/test.txt"),
         pid: 1234,
@@ -698,32 +644,13 @@ async fn test_subscriber_task_receives_events() {
 }
 
 #[tokio::test]
-async fn test_subscriber_task_filters_by_cmd() {
-    use crate::common::ChainLink;
-    let chain = vec![
-        ChainLink {
-            pid: 100,
-            comm: "bash".into(),
-            cmd: "bash".into(),
-            user: "root".into(),
-        },
-        ChainLink {
-            pid: 200,
-            comm: "myapp".into(),
-            cmd: "myapp".into(),
-            user: "root".into(),
-        },
-    ];
-    assert!(chains_contain(&chain, "myapp"));
-    assert!(!chains_contain(&chain, "other-app"));
-}
-
-#[tokio::test]
 async fn test_subscriber_task_filters_by_type() {
     let allowed = [EventType::Delete, EventType::CloseWrite];
 
     let create_event = FileEvent {
         time: Timestamp::now(),
+        time_unix_us: 0,
+        group: "_global".into(),
         event_type: EventType::Create,
         path: PathBuf::from("/tmp/ignored.txt"),
         pid: 1,
@@ -740,6 +667,8 @@ async fn test_subscriber_task_filters_by_type() {
 
     let delete_event = FileEvent {
         time: Timestamp::now(),
+        time_unix_us: 0,
+        group: "_global".into(),
         event_type: EventType::Delete,
         path: PathBuf::from("/tmp/deleted.txt"),
         pid: 2,
@@ -762,6 +691,8 @@ async fn test_subscriber_task_handles_lagged() {
     for i in 0..10 {
         let _ = tx.send(FileEvent {
             time: Timestamp::now(),
+            time_unix_us: 0,
+            group: "_global".into(),
             event_type: EventType::Create,
             path: PathBuf::from(format!("/tmp/batch_{}.txt", i)),
             pid: 100 + i as u32,
@@ -798,6 +729,8 @@ async fn test_subscriber_task_handles_lagged() {
 fn test_file_event_comm_field() {
     let event = FileEvent {
         time: Timestamp::now(),
+        time_unix_us: 0,
+        group: "_global".into(),
         event_type: EventType::Create,
         path: PathBuf::from("/tmp/test.txt"),
         pid: 1234,
@@ -822,6 +755,8 @@ fn test_file_event_chain_as_vec() {
     use crate::common::ChainLink;
     let event = FileEvent {
         time: Timestamp::now(),
+        time_unix_us: 0,
+        group: "_global".into(),
         event_type: EventType::Create,
         path: PathBuf::from("/tmp/test.txt"),
         pid: 1234,
@@ -858,6 +793,8 @@ fn test_file_event_json_serialization() {
     use crate::common::ChainLink;
     let event = FileEvent {
         time: Timestamp::now(),
+        time_unix_us: 0,
+        group: "_global".into(),
         event_type: EventType::Create,
         path: PathBuf::from("/tmp/test.txt"),
         pid: 1234,
@@ -890,6 +827,360 @@ fn test_file_event_json_serialization() {
     assert_eq!(parsed.cmd, "touch /tmp/test.txt");
     assert_eq!(parsed.chain.len(), 1);
     assert_eq!(parsed.chain[0].comm, "touch");
+}
+
+#[test]
+fn chain_is_rebuilt_after_a_late_fork() {
+    use proc_tree::{
+        ClockDomain, DomainId, EventMeta, HistoryPolicy, IdentityEvidence, LifecycleEvent,
+        ProcessMetadata, ProcessTracker, StopPolicy, Tgid, Tid, TrackerConfig,
+    };
+
+    let mut tracker = ProcessTracker::new(TrackerConfig {
+        domain: DomainId(1),
+        history: HistoryPolicy::Count(64),
+        stop: StopPolicy::Continue,
+    });
+    let src = tracker.register_source(crate::common::proc_cache::source_capabilities());
+
+    let meta = |cursor| EventMeta {
+        src,
+        epoch: 0,
+        timestamp: None,
+        clock: ClockDomain::BootMonotonic,
+        cursor: Some(cursor),
+    };
+    tracker.apply(&LifecycleEvent::Spawn {
+        meta: meta(1),
+        child_tid: Tid(1),
+        child_tgid: Tgid(1),
+        parent_tid: Tid(0),
+        parent_tgid: Tgid(0),
+        evidence: IdentityEvidence::Weak,
+    });
+    let root = tracker.current(Tgid(1)).expect("root");
+    tracker.enrich(
+        root,
+        Some(ProcessMetadata {
+            comm: Some("init".into()),
+            uid: Some(0),
+        }),
+    );
+
+    // The fork that the first drain missed; it is applied before the patch.
+    tracker.apply(&LifecycleEvent::Spawn {
+        meta: meta(2),
+        child_tid: Tid(100),
+        child_tgid: Tgid(100),
+        parent_tid: Tid(1),
+        parent_tgid: Tgid(1),
+        evidence: IdentityEvidence::Weak,
+    });
+    let child = tracker.current(Tgid(100)).expect("child");
+    tracker.enrich(
+        child,
+        Some(ProcessMetadata {
+            comm: Some("touch".into()),
+            uid: Some(0),
+        }),
+    );
+
+    let chain_key = tracker.current(Tgid(100));
+    let mut monitor = make_monitor(vec!["/tmp"], None, None, false);
+    monitor.proc.tracker = Some(tracker);
+
+    let mut pending = vec![PendingEvent {
+        event: make_event("/tmp/late", EventType::Modify, 100, 0),
+        pid: 100,
+        chain_enabled: true,
+        chain_key,
+    }];
+    monitor.patch_pending_events(&mut pending);
+
+    let comms: Vec<_> = pending[0]
+        .event
+        .chain
+        .iter()
+        .map(|link| link.comm.as_str())
+        .collect();
+    assert_eq!(comms, vec!["touch", "init"]);
+}
+
+#[test]
+fn chain_survives_an_exit_between_the_drains() {
+    use proc_tree::{
+        ClockDomain, DomainId, EventMeta, ExitScope, HistoryPolicy, IdentityEvidence,
+        LifecycleEvent, ProcessMetadata, ProcessTracker, StopPolicy, Tgid, Tid, TrackerConfig,
+    };
+
+    let mut tracker = ProcessTracker::new(TrackerConfig {
+        domain: DomainId(1),
+        history: HistoryPolicy::Count(64),
+        stop: StopPolicy::Continue,
+    });
+    let src = tracker.register_source(crate::common::proc_cache::source_capabilities());
+    let meta = |cursor| EventMeta {
+        src,
+        epoch: 0,
+        timestamp: None,
+        clock: ClockDomain::BootMonotonic,
+        cursor: Some(cursor),
+    };
+    for (cursor, child, parent, comm) in [(1, 1, 0, "init"), (2, 100, 1, "short-lived")] {
+        tracker.apply(&LifecycleEvent::Spawn {
+            meta: meta(cursor),
+            child_tid: Tid(child),
+            child_tgid: Tgid(child),
+            parent_tid: Tid(parent),
+            parent_tgid: Tgid(parent),
+            evidence: IdentityEvidence::Weak,
+        });
+        if let Some(key) = tracker.current(Tgid(child)) {
+            tracker.enrich(
+                key,
+                Some(ProcessMetadata {
+                    comm: Some(comm.into()),
+                    uid: Some(0),
+                }),
+            );
+        }
+    }
+
+    // The batch-time chain is captured before the exit is drained.
+    let batch_chain = crate::common::utils::build_chain(&tracker, 100);
+    let chain_key = tracker.current(Tgid(100));
+    assert_eq!(batch_chain.len(), 2);
+
+    tracker.apply(&LifecycleEvent::Exit {
+        meta: meta(3),
+        tid: Tid(100),
+        tgid: Tgid(100),
+        scope: ExitScope::Task,
+    });
+
+    let mut monitor = make_monitor(vec!["/tmp"], None, None, false);
+    monitor.proc.tracker = Some(tracker);
+    let mut event = make_event("/tmp/short-lived", EventType::Modify, 100, 0);
+    event.chain = batch_chain;
+    let mut pending = vec![PendingEvent {
+        event,
+        pid: 100,
+        chain_enabled: true,
+        chain_key,
+    }];
+    monitor.patch_pending_events(&mut pending);
+
+    let comms: Vec<_> = pending[0]
+        .event
+        .chain
+        .iter()
+        .map(|link| link.comm.as_str())
+        .collect();
+    assert_eq!(
+        comms,
+        vec!["short-lived", "init"],
+        "an exited process keeps the chain built at batch time"
+    );
+}
+
+#[test]
+fn chain_uses_the_current_generation_after_pid_reuse() {
+    use proc_tree::{
+        ClockDomain, DomainId, EventMeta, ExitScope, HistoryPolicy, IdentityEvidence,
+        LifecycleEvent, ProcessMetadata, ProcessTracker, StopPolicy, Tgid, Tid, TrackerConfig,
+    };
+
+    let mut tracker = ProcessTracker::new(TrackerConfig {
+        domain: DomainId(1),
+        history: HistoryPolicy::Count(64),
+        stop: StopPolicy::Continue,
+    });
+    let src = tracker.register_source(crate::common::proc_cache::source_capabilities());
+    let meta = |cursor| EventMeta {
+        src,
+        epoch: 0,
+        timestamp: None,
+        clock: ClockDomain::BootMonotonic,
+        cursor: Some(cursor),
+    };
+    let spawn = |tracker: &mut ProcessTracker, cursor, child, parent, comm: &str| {
+        tracker.apply(&LifecycleEvent::Spawn {
+            meta: meta(cursor),
+            child_tid: Tid(child),
+            child_tgid: Tgid(child),
+            parent_tid: Tid(parent),
+            parent_tgid: Tgid(parent),
+            evidence: IdentityEvidence::Weak,
+        });
+        if let Some(key) = tracker.current(Tgid(child)) {
+            tracker.enrich(
+                key,
+                Some(ProcessMetadata {
+                    comm: Some(comm.into()),
+                    uid: Some(0),
+                }),
+            );
+        }
+    };
+
+    spawn(&mut tracker, 1, 1, 0, "init-a");
+    spawn(&mut tracker, 2, 2, 0, "init-b");
+    spawn(&mut tracker, 3, 100, 1, "old-child");
+    tracker.apply(&LifecycleEvent::Exit {
+        meta: meta(4),
+        tid: Tid(100),
+        tgid: Tgid(100),
+        scope: ExitScope::Task,
+    });
+    spawn(&mut tracker, 5, 100, 2, "new-child");
+
+    let mut monitor = make_monitor(vec!["/tmp"], None, None, false);
+    monitor.proc.tracker = Some(tracker);
+    let mut pending = vec![PendingEvent {
+        event: make_event("/tmp/reused", EventType::Modify, 100, 0),
+        pid: 100,
+        chain_enabled: true,
+        chain_key: None,
+    }];
+    monitor.patch_pending_events(&mut pending);
+
+    let comms: Vec<_> = pending[0]
+        .event
+        .chain
+        .iter()
+        .map(|link| link.comm.as_str())
+        .collect();
+    assert_eq!(
+        comms,
+        vec!["new-child", "init-b"],
+        "a reused pid must not inherit the old parent"
+    );
+}
+
+#[test]
+fn chain_keeps_the_old_generation_when_pid_reuse_precedes_patch() {
+    use proc_tree::{
+        ClockDomain, DomainId, EventMeta, ExitScope, HistoryPolicy, IdentityEvidence,
+        LifecycleEvent, ProcessMetadata, ProcessTracker, StopPolicy, Tgid, Tid, TrackerConfig,
+    };
+
+    let mut tracker = ProcessTracker::new(TrackerConfig {
+        domain: DomainId(1),
+        history: HistoryPolicy::Count(64),
+        stop: StopPolicy::Continue,
+    });
+    let src = tracker.register_source(crate::common::proc_cache::source_capabilities());
+    let meta = |cursor| EventMeta {
+        src,
+        epoch: 0,
+        timestamp: None,
+        clock: ClockDomain::BootMonotonic,
+        cursor: Some(cursor),
+    };
+    let spawn = |tracker: &mut ProcessTracker, cursor, child, parent, comm: &str| {
+        tracker.apply(&LifecycleEvent::Spawn {
+            meta: meta(cursor),
+            child_tid: Tid(child),
+            child_tgid: Tgid(child),
+            parent_tid: Tid(parent),
+            parent_tgid: Tgid(parent),
+            evidence: IdentityEvidence::Weak,
+        });
+        if let Some(key) = tracker.current(Tgid(child)) {
+            tracker.enrich(
+                key,
+                Some(ProcessMetadata {
+                    comm: Some(comm.into()),
+                    uid: Some(0),
+                }),
+            );
+        }
+    };
+
+    spawn(&mut tracker, 1, 1, 0, "init-a");
+    spawn(&mut tracker, 2, 2, 0, "init-b");
+    spawn(&mut tracker, 3, 100, 1, "old-child");
+    let old_key = tracker.current(Tgid(100));
+    let old_chain = crate::common::utils::build_chain(&tracker, 100);
+    tracker.apply(&LifecycleEvent::Exit {
+        meta: meta(4),
+        tid: Tid(100),
+        tgid: Tgid(100),
+        scope: ExitScope::Task,
+    });
+    spawn(&mut tracker, 5, 100, 2, "new-child");
+
+    let mut monitor = make_monitor(vec!["/tmp"], None, None, false);
+    monitor.proc.tracker = Some(tracker);
+    let mut event = make_event("/tmp/old-generation", EventType::Modify, 100, 0);
+    event.chain = old_chain;
+    let mut pending = vec![PendingEvent {
+        event,
+        pid: 100,
+        chain_enabled: true,
+        chain_key: old_key,
+    }];
+    monitor.patch_pending_events(&mut pending);
+
+    let comms: Vec<_> = pending[0]
+        .event
+        .chain
+        .iter()
+        .map(|link| link.comm.as_str())
+        .collect();
+    assert_eq!(
+        comms,
+        vec!["old-child", "init-a"],
+        "a reused pid must not overwrite the old generation's chain"
+    );
+}
+
+#[tokio::test]
+async fn subscriber_filters_by_cmd_group_not_chain() {
+    use crate::common::metrics::MetricsRegistry;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let (server, client) = tokio::net::UnixStream::pair().unwrap();
+    let (_, writer) = server.into_split();
+    let (tx, rx) = tokio::sync::broadcast::channel(8);
+
+    tokio::spawn(super::socket_handler::subscriber_task(
+        writer,
+        rx,
+        Some("_global".into()),
+        None,
+        MetricsRegistry::new(false),
+    ));
+
+    let mut reader = BufReader::new(client);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert_eq!(line.trim(), "\"Ok\"");
+
+    let mut global = make_event("/tmp/global", EventType::Create, 1, 0);
+    global.chain.push(crate::common::ChainLink {
+        pid: 1,
+        comm: "init".into(),
+        cmd: "init".into(),
+        user: "root".into(),
+    });
+    let named = make_event("/tmp/named", EventType::Create, 2, 0);
+
+    global.group = "_global".into();
+    let mut named = named;
+    named.group = "nginx".into();
+    tx.send(global).unwrap();
+    tx.send(named).unwrap();
+
+    let mut event_line = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        reader.read_line(&mut event_line),
+    )
+    .await
+    .expect("subscriber should emit the global event")
+    .unwrap();
+    assert!(event_line.contains("\"/tmp/global\""), "{event_line}");
 }
 
 // ---- FAN_RENAME expansion ----

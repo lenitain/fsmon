@@ -44,10 +44,8 @@ mod temp_marks;
 pub(crate) use channel::{EventReceiver, EventSender};
 pub(crate) use events::PendingEvent;
 use factory::FanotifyFactory;
-pub(crate) use file_writer::FileLogWriter;
+pub(crate) use file_writer::EventLogWriter;
 pub(crate) use reader::ReaderState;
-#[cfg(test)]
-pub(crate) use socket_handler::chains_contain;
 pub(crate) use socket_handler::tokio_io_oneshot;
 
 // ---- MonitorConfig ----
@@ -77,7 +75,8 @@ pub struct MonitorConfig {
     pub cache_config: Option<ResolvedCacheConfig>,
     pub disk_min_free: Option<String>,
     pub subscribe_buf: Option<usize>,
-    pub local_time: bool,
+    /// Build the ancestry chain for `_global` entries as well as named groups.
+    pub chain_global: bool,
     pub metrics_interval: Option<u64>,
     pub watchdog_interval: Option<u64>,
 }
@@ -93,7 +92,7 @@ impl std::fmt::Debug for MonitorConfig {
             .field("cache_config", &self.cache_config)
             .field("disk_min_free", &self.disk_min_free)
             .field("subscribe_buf", &self.subscribe_buf)
-            .field("local_time", &self.local_time)
+            .field("chain_global", &self.chain_global)
             .field("metrics_interval", &self.metrics_interval)
             .field("watchdog_interval", &self.watchdog_interval)
             .finish()
@@ -114,7 +113,7 @@ impl MonitorConfig {
             cache_config: None,
             disk_min_free: None,
             subscribe_buf: None,
-            local_time: false,
+            chain_global: true,
             metrics_interval: None,
             watchdog_interval: None,
         }
@@ -134,7 +133,7 @@ impl Default for MonitorConfig {
             cache_config: None,
             disk_min_free: None,
             subscribe_buf: None,
-            local_time: false,
+            chain_global: true,
             metrics_interval: None,
             watchdog_interval: None,
         }
@@ -233,9 +232,9 @@ pub struct Monitor {
     /// Metrics report interval. None = disabled.
     metrics_interval: Option<std::time::Duration>,
     /// Unified event stream: broadcast channel for all consumers.
-    pub(crate) event_stream_tx: Option<tokio::sync::broadcast::Sender<(FileEvent, String)>>,
-    /// Use local time instead of UTC in timestamp serialization.
-    pub(crate) local_time: bool,
+    pub(crate) event_stream_tx: Option<tokio::sync::broadcast::Sender<FileEvent>>,
+    /// Build the ancestry chain for `_global` entries as well as named groups.
+    pub(crate) chain_global: bool,
     /// Atomic metrics counters (thread-safe, cloneable).
     pub(crate) metrics: MetricsRegistry,
     /// Watchdog manager for systemd integration.
@@ -257,7 +256,7 @@ impl std::fmt::Debug for Monitor {
             .field("daemon_pid", &self.daemon_pid)
             .field("debug", &self.debug)
             .field("disk_min_free", &self.disk_min_free)
-            .field("local_time", &self.local_time)
+            .field("chain_global", &self.chain_global)
             .finish()
     }
 }
@@ -379,10 +378,10 @@ impl Monitor {
             metrics_interval: metrics_interval_dur,
             event_stream_tx: {
                 let cap = subscribe_buf.unwrap_or(4096).max(1);
-                let (tx, _) = tokio::sync::broadcast::channel::<(FileEvent, String)>(cap);
+                let (tx, _) = tokio::sync::broadcast::channel::<FileEvent>(cap);
                 Some(tx)
             },
-            local_time: cfg.local_time,
+            chain_global: cfg.chain_global,
             metrics: MetricsRegistry::new(cfg.metrics_interval.is_some()),
             watchdog: Some(Watchdog::new(cfg.watchdog_interval)),
             privileged: false,
@@ -443,7 +442,7 @@ impl Monitor {
         // Print startup status and metrics
         self.print_startup_status(fan_group_count);
 
-        // Spawn reader tasks and file writer
+        // Spawn reader tasks and event writer
         let (mut event_rx, dir_cache) = self.spawn_tasks();
 
         // --- Signal handlers ---
@@ -621,7 +620,7 @@ impl Monitor {
             }
         }
 
-        println!("\nStopping file trace monitor...");
+        eprintln!("\nStopping file trace monitor...");
         drop(self.event_stream_tx.take());
         Ok(())
     }
@@ -674,7 +673,7 @@ impl Monitor {
     fn send_pending_events(&self, pending: &[PendingEvent]) {
         if let Some(ref tx) = self.event_stream_tx {
             for pe in pending {
-                let _ = tx.send((pe.event.clone(), pe.cmd_name.clone()));
+                let _ = tx.send(pe.event.clone());
             }
         }
     }

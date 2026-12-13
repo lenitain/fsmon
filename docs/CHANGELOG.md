@@ -5,6 +5,51 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+The product surface is now the attributed event stream and the control plane. The
+read-side query commands and the log-retention implementation are gone; `jq` and
+`logrotate` own those jobs. This is a breaking change under the crate's pre-1.0
+policy; the release number is left for the release commit.
+
+### Removed
+
+- **`fsmon query`, `fsmon changes`, and `fsmon clean`.** JSONL is the query
+  interface. Use `jq` for filtering, projection, deduplication, and "latest per
+  path"; use `logrotate` or `systemd-tmpfiles` for retention. The tests,
+  benchmarks, help topics, and `[logging].keep_days` / `[logging].size` keys are
+  gone with them.
+- **`[logging].local_time` and `daemon --logging-local-time`.** `time` is always
+  RFC 3339 UTC. Presentation is the consumer's job.
+- **The `timefilter` and `tempfile` runtime dependencies.**
+
+### Changed
+
+- **One `events.jsonl` stream replaces one file per cmd group.** The file is
+  `<logging.path>/events.jsonl`; `[logging].path` keeps its directory meaning.
+  Each record carries `group` (`_global` or a named group), so records routed to
+  different groups remain distinguishable in the merged stream. A record that
+  matches several groups is still written once per group.
+- **The writer follows log rotation.** Before each write it compares the path's
+  `(dev, ino)` with the open descriptor, so `logrotate`'s rename-and-create
+  rotation moves subsequent events to the new file. An externally deleted file is
+  recreated. File logging still retries a failed disk every 10 seconds through a
+  10,000-event buffer.
+- **The ancestry chain is captured at batch time and rebuilt after the second
+  proc drain only for the same process generation.** A fork that was already
+  queued when the file event arrived is now part of the record; a process that
+  exits between the drains keeps the chain captured earlier, and a pid reused
+  before the patch keeps the old generation's chain. `[daemon].chain_global`
+  (default `true`) extends chain building to `_global` entries; set it to
+  `false` on high-volume global watches to reduce `/proc` reads.
+- **Subscription `track_cmd` filters by routing group.** It compares the record's
+  `group`, not whether the chain is empty or contains a `comm`. A `_global`
+  record with a chain still matches `_global`.
+- **`FileEvent` has `time_unix_us` and `group`.** `time_unix_us` is the same
+  instant as `time`, in microseconds since the epoch and within jq's exact integer
+  range. Both fields default on deserialization, so records written before this
+  change still parse.
+
 ## [0.5.7] - 2026-11-21
 
 No new features, no new commands, and no change to the event stream: the same

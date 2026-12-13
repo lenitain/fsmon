@@ -1,5 +1,5 @@
 // Tests that require binary-internal types (Cli, Commands) or binary-internal
-// functions (commands::cmd_add, cmd_remove, cmd_clean).
+// functions (commands::cmd_add, cmd_remove).
 
 use super::*;
 use clap::Parser;
@@ -452,104 +452,5 @@ fn test_integration_remove_keeps_other_cmds() {
         assert!(store.get(mp, None).is_some());
         assert!(store.get(mp, Some("app_b")).is_some());
         assert!(store.get(mp, Some("app_a")).is_none());
-    });
-}
-
-// ---- Edge cases: query ----
-
-#[test]
-fn test_integration_query_missing_cmd_fails() {
-    use fsmon::common::query::Query;
-    let q = Query::new(PathBuf::from("/nonexistent"), None, None, vec![], false);
-    assert!(q.resolve_log_files().unwrap().is_empty());
-}
-
-#[test]
-fn test_integration_query_cmd_no_log_file() {
-    with_isolated_home(|_home, _mp| {
-        use fsmon::common::query::Query;
-        let q = Query::new(
-            PathBuf::from("/nonexistent_log_dir"),
-            Some("ghost".into()),
-            None,
-            vec![],
-            false,
-        );
-        let files = q.resolve_log_files().unwrap();
-        assert!(files.is_empty(), "nonexistent cmd should yield no files");
-    });
-}
-
-// ---- Edge cases: clean ----
-
-#[test]
-fn test_integration_clean_missing_cmd_fails() {
-    with_isolated_home(|_home, _mp| {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(super::commands::cmd_clean(CleanArgs {
-            cmd: None,
-            time: None,
-            size: None,
-            dry_run: false,
-        }));
-        assert!(result.is_err(), "missing cmd should fail");
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("CMD is required"), "got: {}", err);
-    });
-}
-
-#[test]
-fn test_integration_clean_nonexistent_log() {
-    with_isolated_home(|_home, _mp| {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let result = rt.block_on(super::commands::cmd_clean(CleanArgs {
-            cmd: Some("ghost".into()),
-            time: None,
-            size: None,
-            dry_run: false,
-        }));
-        assert!(result.is_ok(), "clean nonexistent log should not error");
-    });
-}
-
-#[test]
-fn test_integration_clean_and_query_round_trip() {
-    with_isolated_home(|home, _mp| {
-        use std::io::Write;
-        let log_dir = {
-            let mut cfg = fsmon::common::config::Config::load().unwrap();
-            cfg.logging.path = Some(std::path::PathBuf::from("~/.local/state/fsmon"));
-            cfg.resolve_paths().unwrap();
-            cfg.logging.path.unwrap()
-        };
-        fs::create_dir_all(&log_dir).unwrap();
-        let log_path = log_dir.join(fsmon::common::utils::cmd_to_log_name("_global"));
-        {
-            let mut f = fs::File::create(&log_path).unwrap();
-            use jiff::{SignedDuration, Timestamp};
-            let ts = Timestamp::now();
-            let old = format!(
-                r#"{{"time":"{}","event_type":"CREATE","path":"/old","pid":1,"cmd":"x","user":"r","file_size":0,"ppid":0,"tgid":0,"chain":""}}"#,
-                (ts - SignedDuration::from_hours(100 * 24)),
-            );
-            let recent = format!(
-                r#"{{"time":"{}","event_type":"MODIFY","path":"/recent","pid":2,"cmd":"y","user":"r","file_size":100,"ppid":0,"tgid":0,"chain":""}}"#,
-                ts,
-            );
-            writeln!(f, "{}", old).unwrap();
-            writeln!(f, "{}", recent).unwrap();
-        }
-
-        {
-            use fsmon::common::query::Query;
-            let q = Query::new(log_dir.clone(), Some("_global".into()), None, vec![], false);
-            let files = q.resolve_log_files().unwrap();
-            assert_eq!(files.len(), 1, "should find _global_log.jsonl");
-        }
-
-        let store = load_store(home);
-        assert_eq!(store.entry_count(), 0);
-
-        let _ = fs::remove_dir_all(home);
     });
 }

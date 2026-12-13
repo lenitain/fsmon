@@ -9,9 +9,6 @@ pub enum HelpTopic {
     Add,
     Remove,
     Monitored,
-    Query,
-    Clean,
-    Changes,
     Health,
 }
 
@@ -25,9 +22,6 @@ impl std::fmt::Debug for HelpTopic {
             HelpTopic::Add => write!(f, "Add"),
             HelpTopic::Remove => write!(f, "Remove"),
             HelpTopic::Monitored => write!(f, "Monitored"),
-            HelpTopic::Query => write!(f, "Query"),
-            HelpTopic::Clean => write!(f, "Clean"),
-            HelpTopic::Changes => write!(f, "Changes"),
             HelpTopic::Health => write!(f, "Health"),
         }
     }
@@ -43,9 +37,6 @@ pub const fn about(topic: HelpTopic) -> &'static str {
         HelpTopic::Add => "Add a path to the monitoring list",
         HelpTopic::Remove => "Remove one or more paths from the monitoring list",
         HelpTopic::Monitored => "List all monitored paths with their configuration",
-        HelpTopic::Query => "Query historical file change events from log files",
-        HelpTopic::Clean => "Clean historical log files, retain by time or size",
-        HelpTopic::Changes => "Show the most recent event per path (deduplicated changes)",
         HelpTopic::Health => "Query daemon health status",
     }
 }
@@ -65,7 +56,7 @@ pub const fn long_about(topic: HelpTopic) -> &'static str {
                 green!("sudo fsmon init --service"),
                 "\n\nConfig:  ~/.config/fsmon/fsmon.toml (created by 'fsmon init')",
                 "\nMonitor: ~/.local/share/fsmon/monitored.jsonl",
-                "\nLogs:    ~/.local/state/fsmon/",
+                "\nEvents:  ~/.local/state/fsmon/events.jsonl",
                 "\nSocket:  /run/user/<UID>/fsmon/daemon.sock\n\n",
                 yellow!("Setup (no sudo needed):"),
                 "\n  ",
@@ -99,23 +90,19 @@ pub const fn long_about(topic: HelpTopic) -> &'static str {
                 "                Remove cmd group\n  ",
                 green!("fsmon monitored"),
                 "                   List monitored paths\n\n",
-                yellow!("Query (stdout JSONL, pipe to jq):"),
+                yellow!("Consume (JSONL, pipe to jq):"),
                 "\n  ",
-                green!("fsmon query <cmd> -t '>1h'"),
-                "       Events from last hour\n  ",
-                green!("fsmon query <cmd> | jq '.'"),
-                "       Pretty print events\n\n",
-                yellow!("Clean (config defaults: keep_days=30, size>=1GB):"),
-                "\n  ",
-                green!("fsmon clean <cmd>"),
-                "                 Clean cmd log\n  ",
-                green!("fsmon clean <cmd> -t '>7d'"),
-                "      Keep last 7 days"
+                green!("tail -F ~/.local/state/fsmon/events.jsonl | jq '.'"),
+                "   Follow events\n  ",
+                green!("jq 'select(.event_type == \"MODIFY\")' events.jsonl"),
+                "   Filter event types\n  ",
+                green!("jq 'select(.time_unix_us >= (now * 1000000 - 3600000000))' events.jsonl"),
+                "   Last hour"
             )
         }
         HelpTopic::Daemon => {
             "Run the fsmon daemon (needs CAP_SYS_ADMIN for pid attribution)\n\n\
-            Monitors all configured paths via fanotify and logs events.\n\
+            Monitors all configured paths via fanotify and writes one JSONL stream.\n\
             Use 'fsmon add'/'fsmon remove' to manage paths dynamically without restarting.\n\n\
             fsmon needs CAP_SYS_ADMIN to create a *privileged* fanotify group. Without\n\
             it the kernel blanks the pid of events caused by other processes\n\
@@ -130,7 +117,7 @@ pub const fn long_about(topic: HelpTopic) -> &'static str {
               FSMON_ALLOW_UNPRIVILEGED=1 fsmon daemon\n\
                                                      Accept degraded mode (pid=0)\n\n\
             Config: ~/.config/fsmon/fsmon.toml\n\
-            Logs:   ~/.local/state/fsmon/"
+            Events: ~/.local/state/fsmon/events.jsonl"
         }
         HelpTopic::Init => {
             "Create the config file (directories created on first use)\n\n\
@@ -140,7 +127,7 @@ pub const fn long_about(topic: HelpTopic) -> &'static str {
             With --service, also installs a hardened systemd unit that runs the\n\
             daemon as your user with only CAP_SYS_ADMIN (AmbientCapabilities),\n\
             SystemCallFilter=@system-service plus the two fanotify syscalls, and\n\
-            write access limited to the store/log/runtime directories:\n\
+            write access limited to the store/event-stream/runtime directories:\n\
               sudo fsmon init --service"
         }
         HelpTopic::Cd => {
@@ -161,8 +148,9 @@ pub const fn long_about(topic: HelpTopic) -> &'static str {
             The entry is added immediately if the daemon is running, and persisted\n\
             in the monitored paths database for automatic monitoring on daemon restart.\n\n\
             No sudo needed — store is updated immediately.\n\n\
-            <CMD> enables process tree tracking: fork/exec children are auto-included.\n\
-            Use '_global' to monitor all events on a path (no process tracking)."
+            <CMD> enables process tree filtering: fork/exec children are auto-included.\n\
+            Use '_global' to monitor every process on a path; ancestry is recorded\n\
+            for both named groups and _global."
         }
         HelpTopic::Remove => {
             "Remove one or more paths from the monitoring list\n\n\
@@ -174,21 +162,6 @@ pub const fn long_about(topic: HelpTopic) -> &'static str {
             "List all monitored paths with their configuration\n\n\
             Displays each path with its recursive flag, event type filters,\n\
             size threshold, path/cmd exclusion patterns."
-        }
-        HelpTopic::Query => {
-            "Query historical file change events from log files\n\n\
-            Output is JSONL (one JSON object per line), pipe to jq for custom filtering.\n\n\
-            Native fsmon query uses binary search and is significantly faster on large logs."
-        }
-        HelpTopic::Clean => {
-            "Clean historical log files, retain by time or size\n\n\
-            Defaults: keep_days=30, size=>=1GB (from fsmon.toml or code fallback).\n\
-            CLI args override config. Daemon does not auto-clean; use cron/systemd timer."
-        }
-        HelpTopic::Changes => {
-            "Show the most recent event per path (deduplicated changes)\n\n\
-            Same format as 'query', but with duplicate paths collapsed:\n\
-            only the latest event for each unique path is shown, sorted by time descending."
         }
         HelpTopic::Health => {
             "Query daemon health status\n\n\

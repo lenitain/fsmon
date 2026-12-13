@@ -138,18 +138,3 @@ fn jsonl_multiple_complete_events_all_parse() {
         .count();
     assert_eq!(count, 3);
 }
-
-// ---- cmd_to_log_name 格式 ----
-
-#[test]
-fn cmd_to_log_name_format() {
-    use fsmon::common::utils::cmd_to_log_name;
-    assert_eq!(cmd_to_log_name("_global"), "_global_log.jsonl");
-    assert_eq!(cmd_to_log_name("myapp"), "myapp_log.jsonl");
-    assert_eq!(cmd_to_log_name("nginx"), "nginx_log.jsonl");
-    // Full cmdline with path separators should be sanitized
-    assert_eq!(
-        cmd_to_log_name("bun /home/user/.bun/bin/pi"),
-        "bun _home_user_.bun_bin_pi_log.jsonl"
-    );
-}

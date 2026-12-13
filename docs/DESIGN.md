@@ -7,9 +7,9 @@ The daemon owns fanotify marks in the kernel, process topology in `ProcessTracke
 | Term | Meaning |
 | --- | --- |
 | Event | One fanotify record after the reader decoded it: mask, pid, resolved path, optional rename pair, optional filesystem error. |
-| Recorded event | A `FileEvent` built from an event and matched entry, then written to a log and broadcast. |
+| Recorded event | A `FileEvent` built from an event and matched entry, then written to `events.jsonl` and broadcast. |
 | Monitored entry | A `(path, PathOptions)` pair, owned by one cmd group. |
-| Cmd group | `_global`, or a process name matched against `comm`; it selects the log file and the process-tree filter. |
+| Cmd group | `_global`, or a process name matched against `comm`; it selects the process-tree filter and the record's `group`. |
 | Filesystem group | One fanotify fd (`FsGroup`) for one `st_dev`, shared by every monitored path on that filesystem. |
 | Mark | An inode mark placed on a directory in a fanotify group. fsmon marks directories, never mounts or whole filesystems. |
 | Reader | The tokio task that reads one filesystem group and decodes its events. |
@@ -30,8 +30,8 @@ fsmon daemon (no capabilities after startup)
 │   └─ signal handling
 ├─ reader task × filesystem group
 │   └─ fanotify fd, path resolution, batched decode
-├─ file writer task
-│   └─ broadcast subscriber, one JSONL file per cmd group
+├─ event writer task
+│   └─ broadcast subscriber, one events.jsonl stream
 └─ fanotify factory (CAP_SYS_ADMIN, seccomp)
     └─ creates groups, adds and removes inode marks
 ```
@@ -57,7 +57,7 @@ The daemon keeps no per-command state between connections. Paths and options liv
 5. Initialize fanotify: compute the union mask, partition entries into pending paths, set up inotify, create or reuse one group per `st_dev`, mark roots and recursive subtrees, and seed the directory-handle cache.
 6. Create and chown the log directory, and run the startup disk-space check. This happens before privilege drop so the chown applies.
 7. Report the privilege state, then call `drop_privileges`.
-8. Print the startup summary, spawn readers and the file writer, register signal handlers and the inotify/proc connector `AsyncFd`s, and send `READY=1` to systemd.
+8. Print the startup summary, spawn readers and the event writer, register signal handlers and the inotify/proc connector `AsyncFd`s, and send `READY=1` to systemd.
 9. Enter the main `tokio::select!` loop.
 
 The socket is bound before `Monitor::new` but the daemon does not accept commands until `run` reaches the event loop. A startup failure removes the socket only on the paths that call `remove_socket`; a clean shutdown leaves it for the next startup to unlink.
@@ -178,11 +178,11 @@ On an event batch, the order is deliberate:
 1. drain proc events before processing, so a fork/exec that happened before the file event is in the tracker;
 2. `process_event_batch`, which expands renames, matches entries, and builds candidate records;
 3. drain proc events again, because the process may have exited between the first drain and the record construction;
-4. `patch_pending_events`, which fills missing `comm`, `cmd`, `ppid`, and `tgid` from the tracker and `/proc`;
+4. `patch_pending_events`, which fills missing `comm`, `cmd`, `ppid`, and `tgid` from the tracker and `/proc`, and rebuilds the chain for the same process generation;
 5. publish the records to the broadcast stream;
 6. `check_pending`, which retries pending paths.
 
-The second drain catches fork/exec/exit messages that were already queued when the file event arrived. A `PendingEvent` is held until both drains have run, so `ppid` and `tgid` can be filled from a fork the first drain missed; `chain` was built during batch processing and is not rebuilt.
+The second drain catches fork/exec/exit messages that were already queued when the file event arrived. A `PendingEvent` is held until both drains have run, so `ppid` and `tgid` can be filled from a fork the first drain missed. The ancestry chain is captured during batch processing, then rebuilt after the second drain only while the process is still the same generation (the batch-time `ProcessKey` must still be current): a late fork is added, a process that exited keeps the chain captured at batch time, and a reused pid keeps the old generation's chain.
 
 ### Batch processing
 
@@ -203,17 +203,20 @@ For a named cmd group, `matches_process_tree` looks up the event PID in `Process
 `build_file_event_for_opts` fills the record:
 
 - `pid` is the absolute value of the kernel's signed pid.
+- `group` is the cmd group that matched the entry: `_global` or a named group.
 - `ppid`/`tgid` come from the tracker; `comm` from tracker metadata, falling back to `/proc`; `cmd` from `/proc/<pid>/cmdline`; `user` from `/proc` metadata, falling back to the file owner.
-- `chain` is built only when the entry has a named cmd. `build_chain` walks `AncestorMode::CurrentParent` from the event process, includes the process itself, and stops at the tracked root, a cycle, or missing history. Each link reads `comm` from metadata and `cmd` from `/proc` on demand.
+- `chain` is built for named cmd groups, and for `_global` when `[daemon].chain_global` is true (the default). It is captured when the record is created, together with the process generation's `ProcessKey`. `patch_pending_events` rebuilds it after the second drain only when `current(tgid)` is that same key (or the key was absent, meaning the fork arrived late). A different key means the pid was reused, so the old generation's chain is kept. `build_chain` walks `AncestorMode::CurrentParent` from the event process, includes the process itself, and stops at the tracked root, a cycle, or missing history. Each link reads `comm` from metadata and `cmd` from `/proc` on demand.
 - `file_size` uses the per-path size cache as described in [Specification](SPEC.md#file-size).
 
 ### Broadcast and logging
 
-Every surviving `(FileEvent, cmd_name)` is sent to a `tokio::sync::broadcast` channel with capacity `subscribe_buf`. The file writer and every live subscriber are receivers. Broadcast lag drops the oldest events for that receiver; the file writer prints the count, and a subscriber receives the newer records after the gap.
+Every surviving `FileEvent` is sent to a `tokio::sync::broadcast` channel with capacity `subscribe_buf`; its `group` field carries the routing group. The event writer and every live subscriber are receivers. Broadcast lag drops the oldest events for that receiver; the writer prints the count, and a subscriber receives the newer records after the gap.
 
-`FileLogWriter` is a single task. It derives the log path as `<cmd with '/' replaced by '_'>_log.jsonl`, keeps up to 64 open `BufWriter<File>` handles, and writes one JSON line per event. A timestamp is serialized as RFC 3339 UTC, or with the local offset when `local_time` is set; the local variant replaces only the `time` value and preserves field order.
+`EventLogWriter` is a single task with a single open file, `<logging.path>/events.jsonl`. It writes one JSON line per event; the record carries `group`, so a merged stream still distinguishes `_global` from a named group. `time` is RFC 3339 UTC and `time_unix_us` is the same instant as microseconds since the epoch.
 
-Once per second the writer flushes all dirty writers and calls `fdatasync` on their files. If a write fails, it moves the event into a bounded 10,000-entry in-memory queue, marks the disk unhealthy, and retries every 10 seconds. When the queue is full, further events are not queued. On a successful retry the queue drains in order. Before syncing a cached handle, the writer checks `fstat(...).st_nlink`; a file deleted externally has `nlink == 0`, and the stale handle is dropped so the next write recreates the path. When the broadcast sender is dropped, the writer's loop ends and flushes its remaining buffers.
+Before each write the writer compares `symlink_metadata(path).(dev, ino)` with the open descriptor. A `logrotate` rename-and-create therefore moves subsequent writes to the new file; an unlinked path is recreated by the next open. The `stat` is one syscall per event and is the price of following rotation without a control protocol.
+
+Once per second the writer flushes its buffer and calls `fdatasync`; a failed flush keeps the buffer for the next tick. If appending fails, it moves the event into a bounded 10,000-entry in-memory queue, marks the disk unhealthy, and retries every 10 seconds. When the queue is full, further events are not queued. On a successful retry the queue drains in order. When the broadcast sender is dropped, the writer's loop ends and flushes its remaining buffer.
 
 File logging is optional. Without `[logging].path`, no writer task is spawned; the broadcast channel still exists for subscribers.
 
@@ -227,7 +230,7 @@ Initialization is one shot: `scan_once` reads `/proc`, `BootstrapBuilder` builds
 
 Each cn_proc message carries a per-CPU sequence. `EventMapper` remembers the last sequence per CPU and reports a gap as `SourceHealth::Gapped` when the next sequence jumps. A netlink overrun reports `SourceHealth::Overrun` and prints a warning. Both record a continuity gap; the tracker continues from the next event. Fork events carry the full TID/TGID four-tuple; `ProcessKey` generations keep a reused pid from inheriting the old process's metadata.
 
-`comm` is the only identity field the event stream carries. The kernel calls the `comm` connector only from the `PR_SET_NAME` branch of `kernel/sys.c`, not from `exec`, so an exec does not produce a `COMM` event. A process that lives long enough is covered by the bootstrap snapshot and later reads of `/proc`; a process that spawns and exits between drains can have no `comm` and no `cmd`. Its file event still carries `pid`; `tgid` and `ppid` are filled from the tracker when its fork event has arrived, and `chain` is built during event processing, so a fork that only appears in the second drain can leave the chain empty.
+`comm` is the only identity field the event stream carries. The kernel calls the `comm` connector only from the `PR_SET_NAME` branch of `kernel/sys.c`, not from `exec`, so an exec does not produce a `COMM` event. A process that lives long enough is covered by the bootstrap snapshot and later reads of `/proc`; a process that spawns and exits between drains can have no `comm` and no `cmd`. Its file event still carries `pid`; `tgid` and `ppid` are filled from the tracker when its fork event has arrived. `chain` is captured at batch time and rebuilt after the second drain only for the same process generation, so a fork that was already queued is included, an exit keeps the earlier chain, and a reused pid keeps the old chain; a fork that never reached the tracker leaves the chain empty.
 
 `cmd` and `user` are always read on demand: `cmd` from `/proc/<pid>/cmdline`, `user` from `/proc` metadata with the file owner as fallback. A `cmd` value can contain arguments; a cmd-group match uses `comm`.
 
@@ -286,7 +289,7 @@ The socket types are in [socket.rs]; dispatch and subscription are in [socket_ha
 | Proc connector cannot be created | Warning; tracker keeps the `/proc` baseline; no lifecycle updates. |
 | Proc connector gap or overrun | An overrun prints a warning; both record a continuity gap; tracking continues. |
 | Disk write failure | Up to 10,000 events buffered; retry every 10 seconds; `disk_buf` reports the queue; a full queue drops new events. |
-| Broadcast receiver lag | File writer prints the dropped count; a subscriber receives the newer records. |
+| Broadcast receiver lag | `EventLogWriter` prints the dropped count; a subscriber receives the newer records. |
 | Invalid socket JSON | `{"Err":{"Transient":"Invalid command: ..."}}`; connection closes. |
 
 ## Decisions
@@ -307,15 +310,19 @@ The store is replaced atomically through a temporary file and rename. `add` and 
 
 Configuration is read once at daemon start. `SIGHUP` reloads the store because entries change frequently; caches, logging, and watchdog settings change rarely and are cheaper to apply through a restart.
 
+Events go to one stream. The record carries `group`, and consumers use `jq`, a collector, or `logrotate` for selection and retention. Keeping the routing key in the record makes the stream self-describing; one file per group would make fsmon own an index and a query contract again.
+
+The ancestry chain is captured at batch time and rebuilt after the second proc drain for named groups and, by default, for `_global`, but only while the process is still the same generation. Capturing early keeps the chain of a process that exits; rebuilding late lets a fork that was already queued appear. The `ProcessKey` comparison keeps a reused pid from taking over the old record. `[daemon].chain_global = false` trades that detail for fewer `/proc` reads on high-volume global watches.
+
 ## Boundaries
 
 - Linux only. The daemon uses fanotify FID marks, inotify, cn_proc, and Linux capability syscalls; there is no inotify-only fallback and no non-Linux build.
 - `FAN_FS_ERROR` is parsed but not requested. fsmon uses inode marks, and the kernel accepts the error flag only on filesystem marks.
 - Event order is the order the main loop processes batches. Readers run concurrently per filesystem group, so there is no global total order across filesystems.
-- Lost events are not replayed. Kernel queue overflow, a missing directory handle, an unresolved rename, and a lagging receiver all lose records; `dir_cache_misses` counts handle misses, `events_unresolved_rename` counts renames with no placeable side, the queue prints a warning, and the file writer prints its own lag count. A subscriber that lags sees the newer records without a counter.
+- Lost events are not replayed. Kernel queue overflow, a missing directory handle, an unresolved rename, and a lagging receiver all lose records; `dir_cache_misses` counts handle misses, `events_unresolved_rename` counts renames with no placeable side, the queue prints a warning, and the event writer prints its own lag count. A subscriber that lags sees the newer records without a counter.
 - The socket has no authentication or version field. Filesystem permissions on the runtime directory are the access boundary; any process that can reach the socket can add, remove, list, or subscribe.
-- The daemon does not rotate or clean logs. `clean` is a separate command, and the daemon only notices external deletion when it next syncs a cached handle.
-- A short-lived process may have empty `comm` and `cmd`, and a named cmd group cannot match it. `pid` remains in the event; `tgid`, `ppid`, and `chain` depend on the fork event's arrival.
+- The daemon appends to one `events.jsonl`; it does not rotate or delete. The writer follows a rename-based rotation and recreates a deleted file, but retention belongs to `logrotate`, `systemd-tmpfiles`, or another consumer.
+- A short-lived process may have empty `comm` and `cmd`, and a named cmd group cannot match it. `pid` remains in the event; `tgid`, `ppid`, and `chain` depend on the fork event's arrival. The chain is captured at batch time and rebuilt after the second drain for the same generation, so a queued fork is included and an exit keeps the earlier chain; a fork that never reached the tracker is not.
 
 [daemon.rs]: ../src/bin/fsmon/commands/daemon.rs#L23
 [monitor.rs]: ../src/common/monitor.rs#L413

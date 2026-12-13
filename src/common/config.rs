@@ -51,6 +51,10 @@ pub struct DaemonConfig {
     /// When set to N > 0, prints a one-line status report to stderr every N seconds.
     /// CLI: --metrics-interval SECS
     pub metrics_interval: Option<u64>,
+    /// Build the ancestry chain for `_global` entries as well as named cmd
+    /// groups. Default: true. Set false to trade attribution detail for lower
+    /// per-event `/proc` cost on high-volume global watches.
+    pub chain_global: Option<bool>,
 }
 
 /// Configuration for the monitored paths store.
@@ -62,21 +66,13 @@ pub struct MonitoredConfig {
 /// Configuration for log file output.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoggingConfig {
-    /// Log file output directory. None or absent = file logging disabled.
-    /// Set a path to enable persistent JSONL log file writing.
-    /// Same pattern as metrics.listen: absent = off, present = on.
+    /// Directory for the single `events.jsonl` stream. None or absent =
+    /// file logging disabled. The daemon appends; rotation and retention are
+    /// the deployment's job.
     pub path: Option<PathBuf>,
-    /// Keep log entries for at most this many days (default: 30).
-    pub keep_days: Option<u32>,
-    /// Maximum size per log file before truncation.
-    pub size: Option<String>,
     /// Minimum free disk space before warning (e.g. "10%", "5GB").
     /// None = no check. Only applies to the log directory filesystem.
     pub disk_min_free: Option<String>,
-    /// Use local time instead of UTC in event timestamps. Default: false.
-    /// When true, timestamps in JSONL output are converted to local timezone
-    /// (e.g. "2026-05-27T07:12:50+08:00" instead of "2026-05-26T23:12:50Z").
-    pub local_time: Option<bool>,
 }
 
 /// Cache configuration (optional — missing fields use code defaults).
@@ -397,10 +393,7 @@ impl Default for Config {
             },
             logging: LoggingConfig {
                 path: Some(PathBuf::from("~/.local/state/fsmon")),
-                keep_days: None,
-                size: None,
                 disk_min_free: None,
-                local_time: None,
             },
             cache: None,
             watchdog: None,
@@ -537,27 +530,20 @@ path = "~/.local/share/fsmon/monitored.jsonl"
 ## Default: disabled (0). CLI: --metrics-interval SECS
 # metrics_interval = 0
 
+## Record the ancestry chain for _global entries as well as named cmd groups.
+## Default: true. Set false on high-volume global watches to reduce /proc reads.
+# chain_global = true
+
 [logging]
-## Log file output directory. Remove this section to disable file logging.
-## Config-only (no CLI flag).
+## Directory for the single events.jsonl stream.
+## Remove this section to disable file logging. The daemon appends; rotation
+## and retention belong to logrotate, systemd-tmpfiles, or another consumer.
 path = "~/.local/state/fsmon"
-
-## Auto-clean: keep entries for at most N days.
-## Config-only (clean command accepts -t/--time per invocation).
-# keep_days = 30
-
-## Auto-clean: truncate log file when it exceeds this size.
-## Config-only (clean command accepts -s/--size per invocation).
-# size = ">=1GB"
 
 ## Warn when free disk space drops below this threshold.
 ## Format: percentage ("10%") or absolute ("5GB").
 ## Default: no check. CLI: --logging-disk-free 10%
 # disk_min_free = "10%"
-
-## Use local time instead of UTC in event timestamps.
-## Default: false (UTC). CLI: --logging-local-time
-# local_time = false
 
 ## ----------------------------------------------------------------
 ## Cache settings. Uncomment to override defaults.

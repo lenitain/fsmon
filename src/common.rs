@@ -1,4 +1,3 @@
-pub mod clean;
 pub mod cli;
 pub mod color;
 pub mod config;
@@ -12,16 +11,12 @@ pub mod monitored;
 pub mod privileges;
 pub mod proc_cache;
 pub mod proc_scan;
-pub mod query;
 pub mod security;
 pub mod socket;
 pub mod utils;
 pub mod watchdog;
-pub use cli::{AddArgs, ChangesArgs, CleanArgs, QueryArgs};
-pub use utils::{
-    SizeFilter, SizeOp, TimeFilter, TimeOp, format_datetime, parse_size, parse_size_filter,
-    parse_time, parse_time_at, parse_time_filter, parse_time_now,
-};
+pub use cli::AddArgs;
+pub use utils::{SizeFilter, SizeOp, parse_size, parse_size_filter};
 
 use anyhow::Result;
 use jiff::Timestamp;
@@ -245,13 +240,16 @@ impl FromStr for EventType {
 /// use std::path::PathBuf;
 ///
 /// # fn main() -> anyhow::Result<()> {
+/// let time = Timestamp::now();
 /// let event = FileEvent {
-///     time: Timestamp::now(),
+///     time,
+///     time_unix_us: time.as_microsecond(),
 ///     event_type: EventType::Create,
 ///     path: PathBuf::from("/tmp/test.txt"),
 ///     pid: 1234,
 ///     comm: "touch".into(),
 ///     cmd: "touch".into(),
+///     group: "_global".into(),
 ///     user: "user".into(),
 ///     file_size: 0,
 ///     ppid: 100,
@@ -269,11 +267,20 @@ impl FromStr for EventType {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEvent {
     pub time: Timestamp,
+    /// Microseconds since the Unix epoch. The machine-sortable form of
+    /// [`time`](Self::time), within the integer range of jq's numbers.
+    /// `#[serde(default)]` lets records written before this field parse.
+    #[serde(default)]
+    pub time_unix_us: i64,
     pub event_type: EventType,
     pub path: PathBuf,
     pub pid: u32,
     pub comm: String,
     pub cmd: String,
+    /// The cmd group this record was routed to: `_global` or a named group.
+    /// A record that matches several groups is written once per group.
+    #[serde(default = "default_group")]
+    pub group: String,
     pub user: String,
     pub file_size: u64,
     #[serde(default)]
@@ -287,6 +294,10 @@ pub struct FileEvent {
     /// Omitted for every other event type, so existing output is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fs_error: Option<(i32, u32)>,
+}
+
+fn default_group() -> String {
+    crate::common::monitored::CMD_GLOBAL.to_string()
 }
 
 /// One ancestry link of a file event chain (RUN-23 replacement for the 0.5
@@ -314,37 +325,11 @@ impl std::fmt::Display for FileEvent {
 }
 
 impl FileEvent {
-    /// Serialize to a single JSON line (for log storage / pipe output)
-    /// Timestamp is in UTC (ISO 8601 with Z suffix).
+    /// Serialize to a single JSON line (for log storage / pipe output).
+    /// `time` is UTC (ISO 8601 with Z suffix); `time_unix_us` is the same
+    /// instant as microseconds since the epoch.
     pub fn to_jsonl_string(&self) -> String {
         serde_json::to_string(self).expect("FileEvent serialization should not fail")
-    }
-
-    /// Serialize to JSONL with timestamp converted to local time.
-    /// Preserves the exact field order of the struct (same as to_jsonl_string),
-    /// only replaces the time value with local timezone offset (e.g. +08:00).
-    pub fn to_jsonl_string_local(&self) -> String {
-        use jiff::tz::TimeZone;
-        let local_time = self
-            .time
-            .display_with_offset(TimeZone::system().to_offset(self.time))
-            .to_string();
-        // Serialize normally to preserve struct field order,
-        // then patch only the time value inline.
-        let json = serde_json::to_string(self).expect("FileEvent serialization");
-        // Find "time":"..." and replace the value
-        if let Some(start) = json.find("\"time\":\"") {
-            let val_start = start + 8; // after "time":"
-            if let Some(end) = json[val_start..].find('"') {
-                let val_end = val_start + end;
-                let mut out = String::with_capacity(json.len() + 10);
-                out.push_str(&json[..val_start]);
-                out.push_str(&local_time);
-                out.push_str(&json[val_end..]);
-                return out;
-            }
-        }
-        json
     }
 
     /// Deserialize from a single JSON line
@@ -367,14 +352,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_to_jsonl_string_field_order() {
+    fn test_to_jsonl_string_time_fields() {
+        let time = Timestamp::now();
         let ev = FileEvent {
-            time: Timestamp::now(),
+            time,
+            time_unix_us: time.as_microsecond(),
             event_type: EventType::Create,
             path: std::path::PathBuf::from("/tmp/test.txt"),
             pid: 1234,
             comm: "touch".into(),
             cmd: "touch".into(),
+            group: "_global".into(),
             user: "pilot".into(),
             file_size: 0,
             ppid: 100,
@@ -383,29 +371,16 @@ mod tests {
             fs_error: None,
         };
 
-        let normal = ev.to_jsonl_string();
-        let local = ev.to_jsonl_string_local();
-
-        fn field_names(s: &str) -> Vec<String> {
-            s[1..s.len() - 1]
-                .split(',')
-                .map(|p| p.split(':').next().unwrap().trim_matches('"').to_string())
-                .collect()
-        }
-        assert_eq!(
-            field_names(&normal),
-            field_names(&local),
-            "field order must be identical"
+        let line = ev.to_jsonl_string();
+        assert!(line.contains("\"time\":\""), "time is serialized");
+        assert!(line.contains("Z\""), "time is UTC");
+        assert!(
+            line.contains(&format!("\"time_unix_us\":{}", time.as_microsecond())),
+            "epoch microseconds are serialized alongside the readable time"
         );
 
-        assert!(
-            normal.contains("\"time\":\"") && normal.contains("Z\""),
-            "normal uses UTC Z"
-        );
-        assert!(
-            local.contains("+"),
-            "local time should have +HH:MM offset, got: {}",
-            &local[..local.len().min(120)]
-        );
+        let parsed = parse_log_line_jsonl(&line).expect("round trip");
+        assert_eq!(parsed.time, time);
+        assert_eq!(parsed.time_unix_us, time.as_microsecond());
     }
 }

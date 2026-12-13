@@ -223,7 +223,6 @@ dependencies = [
  "smallvec",
  "temp-env",
  "tempfile",
- "timefilter",
  "tokio",
  "toml",
  "users",
@@ -686,13 +685,6 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "timefilter"
-version = "0.3.0"
-dependencies = [
- "jiff",
 ]
 
 [[package]]

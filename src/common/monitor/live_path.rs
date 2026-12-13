@@ -60,7 +60,7 @@ impl Monitor {
                 .cmd
                 .as_deref()
                 .unwrap_or(crate::common::monitored::CMD_GLOBAL);
-            println!(
+            eprintln!(
                 "Monitoring entry: [{}] {} (recursive={})",
                 cmd_label,
                 path.display(),
@@ -126,7 +126,7 @@ impl Monitor {
             .cmd
             .as_deref()
             .unwrap_or(crate::common::monitored::CMD_GLOBAL);
-        println!(
+        eprintln!(
             "Monitoring entry: [{}] {} (recursive={})",
             cmd_label,
             path.display(),
@@ -284,7 +284,7 @@ impl Monitor {
                 self.canonical_paths.remove(pos);
                 self.fanotify.path_to_group.remove(path);
             }
-            println!("Removed entry: {}", path.display());
+            eprintln!("Removed entry: {}", path.display());
         } else {
             let new_mask = self
                 .monitored_entries
@@ -310,7 +310,7 @@ impl Monitor {
                 new_mask
             );
             let label = cmd.unwrap_or("?");
-            println!("Removed entry: [{}] {}", label, path.display());
+            eprintln!("Removed entry: [{}] {}", label, path.display());
         }
         self.metrics
             .set_monitored_paths(self.monitored_entries.len() as i64);

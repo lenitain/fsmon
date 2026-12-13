@@ -2,10 +2,12 @@
 
 Minimal examples for fsmon's two JSONL data exits.
 
-## ① JSONL file — persistent on-disk events
+## ① `events.jsonl` — the append-only event stream
 
-- `examples/read-jsonl.sh` — jq queries, recent events
-- `examples/read-jsonl.py` — same in Python
+One file, one record per line, one `group` field per record.
+
+- `examples/read-jsonl.sh` — `tail` + `jq`
+- `examples/read-jsonl.py` — the same in Python
 
 ## ② Unix socket — zero-disk real-time stream
 

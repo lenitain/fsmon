@@ -36,7 +36,6 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 proc-connector = { version = "0.3.0", path = "../proc-connector" }
 libc = "0.2"
-tempfile = "3"
 nix = { version = "0.32", default-features = false, features = ["user", "fs", "socket", "signal"] }
 anyhow = "1.0"
 users = "0.11"
@@ -46,7 +45,6 @@ smallvec = "1.16"
 inotify = { version = "0.11", default-features = false }
 toml = "1.1"
 sizefilter = { version = "0.3.0", path = "../sizefilter" }
-timefilter = { version = "0.3.0", path = "../timefilter" }
 slotmap = "1.1"
 proc-tree = { version = "0.6.0", default-features = false, features = ["procf"], path = "../proc-tree" }
 clap_mangen = "0.3"

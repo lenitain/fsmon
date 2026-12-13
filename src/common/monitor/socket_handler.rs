@@ -61,12 +61,8 @@ impl Monitor {
         writer: tokio::net::unix::OwnedWriteHalf,
         cmd: &SocketCmd,
     ) {
-        let (track_cmd, types, local_time) = match cmd {
-            SocketCmd::Subscribe {
-                types,
-                track_cmd,
-                local_time,
-            } => (track_cmd.clone(), types.clone(), *local_time),
+        let (track_cmd, types) = match cmd {
+            SocketCmd::Subscribe { types, track_cmd } => (track_cmd.clone(), types.clone()),
             _ => {
                 // This should never happen, but handle gracefully
                 tokio::spawn(write_resp_and_close(
@@ -97,19 +93,9 @@ impl Monitor {
                 .collect()
         });
 
-        // Subscriber can override local_time per-connection.
-        // If not specified, use daemon default.
-        let sub_local = local_time.unwrap_or(self.local_time);
         let sub_metrics = self.metrics.clone();
         self.metrics.inc_subscribers();
-        tokio::spawn(subscriber_task(
-            writer,
-            rx,
-            track_cmd,
-            types,
-            sub_local,
-            sub_metrics,
-        ));
+        tokio::spawn(subscriber_task(writer, rx, track_cmd, types, sub_metrics));
     }
 
     pub(crate) fn handle_socket_cmd(
@@ -267,18 +253,12 @@ pub(crate) async fn tokio_io_oneshot(mut writer: tokio::net::unix::OwnedWriteHal
     let _ = writer.write_all(data.as_bytes()).await;
 }
 
-/// Check if a cmd group name appears in a chain.
-pub(crate) fn chains_contain(chain: &[crate::common::ChainLink], cmd_name: &str) -> bool {
-    chain.iter().any(|link| link.comm == cmd_name)
-}
-
 /// Stream events from a broadcast receiver to a subscriber socket.
 pub(crate) async fn subscriber_task(
     mut writer: tokio::net::unix::OwnedWriteHalf,
-    mut rx: tokio::sync::broadcast::Receiver<(FileEvent, String)>,
+    mut rx: tokio::sync::broadcast::Receiver<FileEvent>,
     track_cmd: Option<String>,
     type_filter: Option<Vec<EventType>>,
-    local_time: bool,
     metrics: MetricsRegistry,
 ) {
     use tokio::io::AsyncWriteExt;
@@ -297,7 +277,7 @@ pub(crate) async fn subscriber_task(
     // 2. Stream events
     loop {
         match rx.recv().await {
-            Ok((event, _cmd_name)) => {
+            Ok(event) => {
                 // Filter fsmon's own events in global mode to prevent
                 // self-triggering feedback loops.
                 if track_cmd.as_deref() == Some(crate::common::monitored::CMD_GLOBAL)
@@ -306,17 +286,13 @@ pub(crate) async fn subscriber_task(
                     continue;
                 }
 
-                // Optional filter by cmd group.
-                // Global events have empty chains (no process tracking).
-                if let Some(ref wanted) = track_cmd {
-                    let keep = if wanted == crate::common::monitored::CMD_GLOBAL {
-                        event.chain.is_empty()
-                    } else {
-                        !event.chain.is_empty() && chains_contain(&event.chain, wanted)
-                    };
-                    if !keep {
-                        continue;
-                    }
+                // A record belongs to exactly one cmd group. The broadcast
+                // payload carries that group name; the chain is attribution,
+                // not routing.
+                if let Some(ref wanted) = track_cmd
+                    && event.group != *wanted
+                {
+                    continue;
                 }
                 // Optional filter by event type
                 if let Some(ref allowed) = type_filter
@@ -325,11 +301,7 @@ pub(crate) async fn subscriber_task(
                     continue;
                 }
 
-                let line = if local_time {
-                    event.to_jsonl_string_local() + "\n"
-                } else {
-                    event.to_jsonl_string() + "\n"
-                };
+                let line = event.to_jsonl_string() + "\n";
                 if writer.write_all(line.as_bytes()).await.is_err() {
                     break; // subscriber disconnected
                 }

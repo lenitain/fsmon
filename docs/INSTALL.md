@@ -43,7 +43,7 @@ The resulting binary is `target/release/fsmon`. `.github/scripts/fetch-path-deps
 fsmon init
 ```
 
-This creates `$XDG_CONFIG_HOME/fsmon/fsmon.toml`, falling back to `~/.config/fsmon/fsmon.toml`. The file is a reference: the two path keys are active with their default values, and every other option is commented out. An unmodified file loads those defaults. `fsmon init` creates only the config file and its parent directory. The store directory is created by `fsmon add` on first use; the log directory is created by `fsmon daemon` or `fsmon cd -l`.
+This creates `$XDG_CONFIG_HOME/fsmon/fsmon.toml`, falling back to `~/.config/fsmon/fsmon.toml`. The file is a reference: the two path keys are active with their default values, and every other option is commented out. An unmodified file loads those defaults. `fsmon init` creates only the config file and its parent directory. The store directory is created by `fsmon add` on first use; the event stream's directory and file are created by `fsmon daemon` or `fsmon cd -l`.
 
 If the file already exists, the command prints `Exists config: <path>` and leaves it alone. The default locations are:
 
@@ -51,7 +51,7 @@ If the file already exists, the command prints `Exists config: <path>` and leave
 | --- | --- |
 | Configuration | `~/.config/fsmon/fsmon.toml` |
 | Monitored store | `~/.local/share/fsmon/monitored.jsonl` |
-| Event logs | `~/.local/state/fsmon/` |
+| Event stream | `~/.local/state/fsmon/events.jsonl` |
 | Socket | `$XDG_RUNTIME_DIR/fsmon/daemon.sock`, or `/run/user/<UID>/fsmon/daemon.sock` |
 | Singleton lock | `$XDG_RUNTIME_DIR/fsmon/lock`, or `/run/user/<UID>/fsmon/lock` |
 
@@ -162,12 +162,13 @@ fsmon health | jq '.Health | {unprivileged, factory_alive, dir_cache_misses}'
 fsmon add _global --path /tmp/fsmon-check -r
 mkdir -p /tmp/fsmon-check
 touch /tmp/fsmon-check/probe
-fsmon query _global -t '>5m'
+tail -n 50 ~/.local/state/fsmon/events.jsonl \
+  | jq 'select(.path == "/tmp/fsmon-check/probe")'
 ```
 
-A working daemon has `unprivileged: false` and `factory_alive: true`. The query should contain a `CREATE` record for `/tmp/fsmon-check/probe` with a nonzero `pid`; `comm` and `cmd` may be empty for this short-lived process, which is a kernel limitation rather than a setup failure. `fsmon changes _global -t '>5m'` should show the same path once.
+A working daemon has `unprivileged: false` and `factory_alive: true`. The stream should contain a `CREATE` record for `/tmp/fsmon-check/probe` with a nonzero `pid`; `comm` and `cmd` may be empty for this short-lived process, which is a kernel limitation rather than a setup failure. The record's `group` is `_global`, and its `chain` is built from whatever fork events reached the tracker.
 
-If no log appears, check `[logging].path` and whether the daemon was started with a different configuration. `fsmon query` reads files, not the daemon.
+If no record appears, check `[logging].path` and whether the daemon was started with a different configuration. The daemon appends to `<logging.path>/events.jsonl`; it does not answer queries itself.
 
 ## Man pages and shell completions
 
@@ -232,10 +233,10 @@ fsmon does not import another monitor's configuration or history. Stop the old a
 | `No entries configured. Waiting for socket commands` | The store is empty. | Run `fsmon add <cmd> --path <path>`. |
 | `Cannot monitor '<path>': this path is the log directory itself` | `add` or the daemon rejected a path that overlaps `[logging].path`. | Choose a path outside the log directory, or move the logs. |
 | `Path '...' does not exist yet — will start monitoring when created.` | The path is pending. | Create it, or verify the parent exists; the daemon retries when the path appears. |
-| Query prints `No matching log files found` | The log directory is missing, or the cmd group has never written a file. | Check `[logging].path` and use the same group name that was added. |
-| `comm` or `cmd` is empty for a `touch`-like process | The process exited before `/proc` could be read, and the kernel does not emit `COMM` on `exec`. | Expected; `pid`, `tgid`, `ppid`, and `chain` are still recorded. |
+| `events.jsonl` is missing | File logging is disabled, the log directory is missing, or the daemon has not written an event yet. | Check `[logging].path`; file logging is created on the first event. |
+| `comm` or `cmd` is empty for a `touch`-like process | The process exited before `/proc` could be read, and the kernel does not emit `COMM` on `exec`. | Expected; `pid` is still recorded. `tgid`, `ppid`, and `chain` depend on the fork event having reached the tracker. |
 | `dir_cache_misses` grows | An event's parent directory handle was not in the cache, so its path was dropped. | Increase `[cache].dir_capacity` or `[cache].dir_ttl_secs`; check for a rename-heavy workload. |
-| `FileLogWriter dropped <n> events (disk too slow)` | The file writer fell behind the broadcast channel. | Check disk latency and `disk_buf`; raising `[cache].subscribe_buf` gives the writer more buffer at the cost of memory. |
+| `EventLogWriter dropped <n> events (disk too slow)` | The event writer fell behind the broadcast channel. | Check disk latency and `disk_buf`; raising `[cache].subscribe_buf` gives the writer more buffer at the cost of memory. |
 | `fanotify queue overflow` | The kernel event queue overflowed. | Reduce the event rate, raise the read buffer, or set a finite `[cache].channel_capacity` to cap memory; blocking readers leaves the kernel queue as the final backstop. |
 | `Exists systemd service` after a config change | The installer never overwrites an existing unit. | Delete the unit, then run `sudo fsmon init --service` again. |
 | Man pages or completions are stale | Generation skips files that already exist. | Delete the specific file under `~/.local/share/man` or the shell completion directory, then rerun `fsmon init -c`. |

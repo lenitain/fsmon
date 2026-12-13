@@ -18,8 +18,15 @@ use super::Monitor;
 /// Pending event ready for broadcast, held back to allow late proc event drain.
 pub(crate) struct PendingEvent {
     pub event: FileEvent,
-    pub cmd_name: String,
     pub pid: u32,
+    /// Whether to build and rebuild this record's ancestry chain.
+    pub chain_enabled: bool,
+    /// The process generation the batch-time chain was built from. A `None`
+    /// key means the process was not in the tracker yet; a rebuild after the
+    /// second drain may then pick up a late fork. A key that no longer matches
+    /// `current(tgid)` means the process exited or the pid was reused, so the
+    /// batch-time chain must be kept.
+    pub chain_key: Option<proc_tree::ProcessKey>,
 }
 
 /// Split each `FAN_RENAME` into the two moves it describes.
@@ -206,8 +213,32 @@ impl Monitor {
                     continue;
                 }
 
+                let cmd_name = opts
+                    .cmd
+                    .as_deref()
+                    .unwrap_or(crate::common::monitored::CMD_GLOBAL)
+                    .to_string();
+                let chain_enabled = opts.cmd.is_some() || self.chain_global;
+                // One kernel event can map to several output types. Build the
+                // chain once and clone it into each record. The key pins the
+                // chain to one process generation, so a pid reused before the
+                // second drain cannot change the attribution.
+                let (batch_chain, chain_key) = if chain_enabled {
+                    match self.proc.tracker.as_ref() {
+                        Some(tracker) => {
+                            let key = tracker.view().current(proc_tree::Tgid(event_pid));
+                            let chain = crate::common::utils::build_chain(tracker, event_pid);
+                            (chain, key)
+                        }
+                        None => (Vec::new(), None),
+                    }
+                } else {
+                    (Vec::new(), None)
+                };
+
                 for event_type in &event_types {
-                    let event = self.build_file_event_for_opts(raw, *event_type, opts);
+                    let mut event = self.build_file_event_for_opts(raw, *event_type, &cmd_name);
+                    event.chain = batch_chain.clone();
 
                     if !self.is_path_in_scope_for_opts(&event.path, opts) {
                         debug_log!(self.debug, "  -> out of scope for this opts");
@@ -215,21 +246,13 @@ impl Monitor {
                     }
 
                     if self.should_output_for_opts(&event, opts) {
-                        debug_log!(
-                            self.debug,
-                            "  -> {}_log.jsonl",
-                            opts.cmd.as_deref().unwrap_or("global")
-                        );
-                        let cmd_name = opts
-                            .cmd
-                            .as_deref()
-                            .unwrap_or(crate::common::monitored::CMD_GLOBAL)
-                            .to_string();
+                        debug_log!(self.debug, "  -> group {}", cmd_name);
 
                         pending.push(PendingEvent {
                             event,
-                            cmd_name,
                             pid: event_pid,
+                            chain_enabled,
+                            chain_key,
                         });
                     }
                 }
@@ -355,8 +378,29 @@ impl Monitor {
 
     /// Resolve "unknown" fields in pending events after proc events have been drained.
     /// Called by the event loop after the second drain.
+    ///
+    /// The chain was captured during batch processing. Here it is rebuilt while
+    /// the process is still the current generation, so a fork/exec that was
+    /// already queued is included; a process that exited between the drains
+    /// keeps the batch-time chain.
     pub(crate) fn patch_pending_events(&self, pending: &mut [PendingEvent]) {
         for pe in pending {
+            let Some(tracker) = self.proc.tracker.as_ref() else {
+                continue;
+            };
+
+            // Rebuild only while the process is still the same generation.
+            // - key matches: the second drain may have added a late fork.
+            // - key is None and current exists: the fork arrived late.
+            // - current is None or a different key: the process exited or the
+            //   pid was reused; keep the batch-time chain.
+            if pe.chain_enabled
+                && let Some(current) = tracker.view().current(proc_tree::Tgid(pe.pid))
+                && (pe.chain_key.is_none() || pe.chain_key == Some(current))
+            {
+                pe.event.chain = crate::common::utils::build_chain(tracker, pe.pid);
+            }
+
             let ev = &mut pe.event;
             if ev.comm.is_empty()
                 || ev.cmd.is_empty()
@@ -368,40 +412,39 @@ impl Monitor {
                 // (after the second drain). comm comes from cn_proc Comm
                 // events; cmd needs /proc (may be gone for short-lived
                 // processes); ppid/tgid are topology.
-                if let Some(t) = self.proc.tracker.as_ref() {
-                    let view = t.view();
-                    if let Some(key) = view.current(proc_tree::Tgid(pe.pid)) {
-                        let node = view.get(key);
-                        if ev.comm.is_empty()
-                            && let Some(comm) = view.metadata(key).and_then(|m| m.comm.clone())
-                        {
-                            ev.comm = comm;
-                        }
-                        if ev.cmd.is_empty() {
-                            ev.cmd = proc_tree::read_cmdline(std::path::Path::new("/proc"), pe.pid)
-                                .unwrap_or_default();
-                        }
-                        if ev.ppid == 0 {
-                            ev.ppid = node
-                                .and_then(|n| n.current_parent())
-                                .map(|p| p.tgid.0)
-                                .unwrap_or(0);
-                        }
-                        if ev.tgid == 0 {
-                            ev.tgid = key.tgid.0;
-                        }
+                let view = tracker.view();
+                if let Some(key) = view.current(proc_tree::Tgid(pe.pid)) {
+                    let node = view.get(key);
+                    if ev.comm.is_empty()
+                        && let Some(comm) = view.metadata(key).and_then(|m| m.comm.clone())
+                    {
+                        ev.comm = comm;
+                    }
+                    if ev.cmd.is_empty() {
+                        ev.cmd = proc_tree::read_cmdline(std::path::Path::new("/proc"), pe.pid)
+                            .unwrap_or_default();
+                    }
+                    if ev.ppid == 0 {
+                        ev.ppid = node
+                            .and_then(|n| n.current_parent())
+                            .map(|p| p.tgid.0)
+                            .unwrap_or(0);
+                    }
+                    if ev.tgid == 0 {
+                        ev.tgid = key.tgid.0;
                     }
                 }
             }
         }
     }
 
-    /// Like `build_file_event` but uses a specific PathOptions for chain building.
+    /// Build the record for one routing group. The chain is attached by
+    /// `process_event_batch` and rebuilt after the second proc drain.
     pub(crate) fn build_file_event_for_opts(
         &mut self,
         raw: &DecodedEvent,
         event_type: EventType,
-        opts: &PathOptions,
+        group: &str,
     ) -> FileEvent {
         let pid = raw.pid.unsigned_abs();
         let event_path: &Path = &raw.path;
@@ -419,14 +462,6 @@ impl Monitor {
             _ => self.file_size_cache.get(event_path).map_or(0, |&s| s),
         };
 
-        // Chain building based on the specific opts' cmd (RUN-23): walk the
-        // current-parent ancestry from the generation-safe tracker; cmdline
-        // is read on demand.
-        let chain = match (opts.cmd.as_ref(), self.proc.tracker.as_ref()) {
-            (Some(_), Some(t)) => crate::common::utils::build_chain(t, pid),
-            _ => Vec::new(),
-        };
-
         // FS_ERROR carries the filesystem's own error code; without it the
         // record only says "some error happened".  Absent for other types.
         let error = if event_type == EventType::FsError {
@@ -435,18 +470,21 @@ impl Monitor {
             None
         };
 
+        let time = Timestamp::now();
         FileEvent {
-            time: Timestamp::now(),
+            time,
+            time_unix_us: time.as_microsecond(),
             event_type,
             path: event_path.to_path_buf(),
             pid,
             comm: info.comm,
             cmd: info.cmd,
+            group: group.to_string(),
             user: info.user,
             file_size,
             ppid: info.ppid,
             tgid: info.tgid,
-            chain,
+            chain: Vec::new(),
             fs_error: error,
         }
     }

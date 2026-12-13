@@ -30,11 +30,11 @@ info "期望 = $n，实际: $count"
 if [ "$count" -ne "$n" ]; then
     fail "CREATE 数量 (期望 $n, 实际 $count)"
     echo "--- 实际查到的 CREATE 文件 ---"
-    fsmon query _global -p "$BENCH_DIR" 2>/dev/null | jq -r 'select(.event_type == "CREATE") | .path' | sort
+    list_paths "CREATE"
     echo "--- 期望的文件 ---"
     for i in $(seq 1 $n); do echo "$BENCH_DIR/file_$i.txt"; done | sort
     echo "--- 差异 ---"
-    diff <(fsmon query _global -p "$BENCH_DIR" 2>/dev/null | jq -r 'select(.event_type == "CREATE") | .path' | sort) <(for i in $(seq 1 $n); do echo "$BENCH_DIR/file_$i.txt"; done | sort) || true
+    diff <(list_paths "CREATE") <(for i in $(seq 1 $n); do echo "$BENCH_DIR/file_$i.txt"; done | sort) || true
 else
     ok "CREATE 数量"
 fi

@@ -11,7 +11,7 @@ failed=0
 
 check_path() {
     local c
-    c=$(fsmon query _global -p "$BENCH_DIR" 2>/dev/null | jq -s "[.[] | select(.path == \"$1\")] | length")
+    c=$(jq -s --arg path "$1" '[.[] | select(.path == $path)] | length' "$LOG_FILE" 2>/dev/null)
     [ "$c" -gt 0 ]
 }
 

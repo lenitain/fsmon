@@ -1,32 +1,26 @@
 #!/usr/bin/env python3
-"""Read fsmon JSONL log files — query + tail"""
+"""Read the fsmon JSONL event stream."""
 
-import glob, json, os, sys
+import json
+import os
+import sys
+from collections import deque
 
-LOGDIR = os.path.expanduser(
-    os.environ.get("XDG_STATE_HOME", "~/.local/state") + "/fsmon"
+LOG = os.path.expanduser(
+    os.environ.get("XDG_STATE_HOME", "~/.local/state") + "/fsmon/events.jsonl"
 )
 
-if not os.path.isdir(LOGDIR):
-    sys.exit(f"log directory not found: {LOGDIR}")
+if not os.path.isfile(LOG):
+    sys.exit(f"event stream not found: {LOG}")
 
-files = sorted(glob.glob(f"{LOGDIR}/*_log.jsonl"))
-if not files:
-    sys.exit(f"no log files in {LOGDIR}")
-
-# Show last 5 events across all log files
+# Show the last 5 events without loading the whole stream.
 print("=== last 5 events ===")
-events = []
-for f in files:
-    with open(f) as fh:
-        for line in fh:
-            events.append(json.loads(line))
-for ev in events[-5:]:
-    print(f"  {ev['time']}  {ev['event_type']:12}  {ev['cmd']:10}  {ev['path']}")
+with open(LOG) as fh:
+    for line in deque(fh, maxlen=5):
+        ev = json.loads(line)
+        print(f"  {ev['time']}  {ev['event_type']:12}  {ev['group']:10}  {ev['path']}")
 
-# Show how to tail specific cmd
 print()
-print("=== how to tail (e.g., nginx only) ===")
-print(f"  tail -f {LOGDIR}/nginx_log.jsonl | jq '.'")
-print(f"  # or use fsmon query:")
-print(f"  fsmon query nginx -t '>1h'")
+print("=== how to follow the stream ===")
+print(f"  tail -F {LOG} | jq '.'")
+print(f"  jq 'select(.group == \"nginx\")' {LOG}")

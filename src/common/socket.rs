@@ -60,7 +60,6 @@ pub enum SocketCmd {
     /// let cmd = SocketCmd::Subscribe {
     ///     types: Some(vec!["MODIFY".to_string()]),
     ///     track_cmd: None,
-    ///     local_time: None,
     /// };
     /// ```
     /// Add a path to monitoring.
@@ -91,11 +90,10 @@ pub enum SocketCmd {
     Subscribe {
         #[serde(skip_serializing_if = "Option::is_none")]
         types: Option<Vec<String>>,
+        /// Keep events belonging to this cmd group. `_global` keeps the
+        /// global group; a named group keeps that group's records.
         #[serde(skip_serializing_if = "Option::is_none")]
         track_cmd: Option<String>,
-        /// Use local time instead of UTC in event timestamps.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        local_time: Option<bool>,
     },
 }
 
@@ -252,19 +250,13 @@ mod tests {
         let cmd = SocketCmd::Subscribe {
             types: None,
             track_cmd: None,
-            local_time: None,
         };
         let json_str = serde_json::to_string(&cmd).unwrap();
         let parsed: SocketCmd = serde_json::from_str(&json_str).unwrap();
         match parsed {
-            SocketCmd::Subscribe {
-                types,
-                track_cmd,
-                local_time,
-            } => {
+            SocketCmd::Subscribe { types, track_cmd } => {
                 assert!(types.is_none());
                 assert!(track_cmd.is_none());
-                assert!(local_time.is_none());
             }
             _ => panic!("Expected Subscribe variant"),
         }
@@ -275,19 +267,13 @@ mod tests {
         let cmd = SocketCmd::Subscribe {
             types: Some(vec!["CREATE".into(), "DELETE".into()]),
             track_cmd: Some("nginx".into()),
-            local_time: Some(true),
         };
         let json_str = serde_json::to_string(&cmd).unwrap();
         let parsed: SocketCmd = serde_json::from_str(&json_str).unwrap();
         match parsed {
-            SocketCmd::Subscribe {
-                types,
-                track_cmd,
-                local_time,
-            } => {
+            SocketCmd::Subscribe { types, track_cmd } => {
                 assert_eq!(track_cmd, Some("nginx".into()));
                 assert_eq!(types, Some(vec!["CREATE".into(), "DELETE".into()]));
-                assert_eq!(local_time, Some(true));
             }
             _ => panic!("Expected Subscribe variant"),
         }
@@ -538,7 +524,6 @@ mod tests {
         let subscribe_cmd = SocketCmd::Subscribe {
             types: Some(vec!["CREATE".into(), "DELETE".into()]),
             track_cmd: Some("nginx".into()),
-            local_time: Some(false),
         };
         let json_payload = serde_json::to_string(&subscribe_cmd).unwrap();
         stream

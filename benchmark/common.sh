@@ -25,7 +25,7 @@ if [ -z "$LOG_DIR" ]; then
     echo "[ERROR] fsmon.toml 中未找到 [logging].path"
     exit 1
 fi
-LOG_FILE="${LOG_DIR}/_global_log.jsonl"
+LOG_FILE="${LOG_DIR}/events.jsonl"
 
 # ── 公共变量 ──
 BENCH_DIR="/tmp/fsmon_benchmark"
@@ -59,6 +59,13 @@ cleanup() {
 }
 
 count_type() {
-    fsmon query _global -p "$BENCH_DIR" 2>/dev/null \
-        | jq -s "[.[] | select(.event_type == \"$1\")] | length"
+    jq -s --arg dir "$BENCH_DIR" --arg type "$1" \
+        '[.[] | select(.event_type == $type and (.path | startswith($dir)))] | length' \
+        "$LOG_FILE" 2>/dev/null
+}
+
+list_paths() {
+    jq -r --arg dir "$BENCH_DIR" --arg type "$1" \
+        'select(.event_type == $type and (.path | startswith($dir))) | .path' \
+        "$LOG_FILE" 2>/dev/null | sort
 }

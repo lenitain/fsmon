@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand, builder::styling};
+pub use fsmon::common::AddArgs;
 use fsmon::common::help::{self, HelpTopic};
-pub use fsmon::common::{AddArgs, ChangesArgs, CleanArgs, QueryArgs};
 use std::path::PathBuf;
 
 mod commands;
@@ -84,12 +84,6 @@ pub enum Commands {
         #[arg(long = "logging-disk-free", value_name = "THRESHOLD")]
         logging_disk_free: Option<String>,
 
-        /// Use local time instead of UTC in event timestamps.
-        /// When set, timestamps show local timezone offset (e.g. +08:00)
-        /// instead of Z suffix.
-        #[arg(long = "logging-local-time")]
-        logging_local_time: bool,
-
         /// Metrics report interval in seconds (default: disabled).
         /// When set to N > 0, prints a one-line status report to stderr every N seconds.
         /// Report includes: uptime, RSS (MB), events processed/written,
@@ -134,21 +128,6 @@ pub enum Commands {
         #[arg(short = 'p', long)]
         paths_only: bool,
     },
-
-    /// Query historical file change events
-    #[command(visible_alias = "q")]
-    #[command(about = help::about(HelpTopic::Query), long_about = help::long_about(HelpTopic::Query))]
-    Query(QueryArgs),
-
-    /// Clean historical log files
-    #[command(visible_alias = "cl")]
-    #[command(about = help::about(HelpTopic::Clean), long_about = help::long_about(HelpTopic::Clean))]
-    Clean(CleanArgs),
-
-    /// Show most recent event per path (deduplicated changes)
-    #[command(visible_alias = "ch")]
-    #[command(about = help::about(HelpTopic::Changes), long_about = help::long_about(HelpTopic::Changes))]
-    Changes(ChangesArgs),
 
     /// Create the config file. Directories are created on first use by
     /// other commands (monitored: fsmon add; logs: fsmon daemon / fsmon cd).

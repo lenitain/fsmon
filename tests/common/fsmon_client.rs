@@ -4,7 +4,6 @@
 
 #![allow(dead_code)]
 
-use fsmon::common::FileEvent;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
@@ -69,13 +68,4 @@ pub fn parse_monitored_output(stdout: &str) -> Vec<(String, String)> {
     }
 
     result
-}
-
-/// Parse `fsmon query` / `fsmon changes` output (JSONL FileEvent lines).
-pub fn parse_query_output(stdout: &str) -> Vec<FileEvent> {
-    stdout
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| serde_json::from_str(l).expect("valid JSONL in query output"))
-        .collect()
 }

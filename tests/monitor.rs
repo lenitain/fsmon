@@ -28,8 +28,11 @@ fn parse_whitespace_only_returns_none() {
 #[test]
 fn event_jsonl_round_trip() {
     use jiff::Timestamp;
+    let time = Timestamp::now();
     let ev = FileEvent {
-        time: Timestamp::now(),
+        time,
+        time_unix_us: time.as_microsecond(),
+        group: "_global".into(),
         event_type: EventType::Modify,
         path: std::path::PathBuf::from("/tmp/test"),
         pid: 42,
@@ -52,10 +55,13 @@ fn event_jsonl_round_trip() {
 }
 
 #[test]
-fn jsonl_local_time_has_offset_not_z() {
+fn jsonl_has_epoch_microseconds() {
     use jiff::Timestamp;
+    let time = Timestamp::now();
     let ev = FileEvent {
-        time: Timestamp::now(),
+        time,
+        time_unix_us: time.as_microsecond(),
+        group: "_global".into(),
         event_type: EventType::Create,
         path: std::path::PathBuf::from("/tmp/x"),
         pid: 1,
@@ -68,25 +74,18 @@ fn jsonl_local_time_has_offset_not_z() {
         chain: Vec::new(),
         fs_error: None,
     };
-    let local = ev.to_jsonl_string_local();
-    // local time must have + or - offset, not Z
-    assert!(
-        local.contains('+') || local.contains('-'),
-        "local time should have timezone offset, got: {}",
-        &local[..local.len().min(120)]
-    );
-    assert!(
-        !local.contains("\"time\":\"")
-            || !local[local.find("\"time\":\"").unwrap()..].contains('Z'),
-        "local time should not end with Z"
-    );
+    let json = ev.to_jsonl_string();
+    assert!(json.contains(&format!("\"time_unix_us\":{}", time.as_microsecond())));
 }
 
 #[test]
 fn jsonl_normal_uses_utc() {
     use jiff::Timestamp;
+    let time = Timestamp::now();
     let ev = FileEvent {
-        time: Timestamp::now(),
+        time,
+        time_unix_us: time.as_microsecond(),
+        group: "_global".into(),
         event_type: EventType::Create,
         path: std::path::PathBuf::from("/tmp/x"),
         pid: 1,
@@ -158,8 +157,11 @@ fn event_type_parse_invalid_returns_err() {
 #[test]
 fn file_event_all_fields_present_in_json() {
     use jiff::Timestamp;
+    let time = Timestamp::now();
     let ev = FileEvent {
-        time: Timestamp::now(),
+        time,
+        time_unix_us: time.as_microsecond(),
+        group: "_global".into(),
         event_type: EventType::Create,
         path: std::path::PathBuf::from("/a/b"),
         pid: 99,
@@ -174,10 +176,12 @@ fn file_event_all_fields_present_in_json() {
     };
     let json = ev.to_jsonl_string();
     assert!(json.contains("\"time\":\""));
+    assert!(json.contains("\"time_unix_us\":"));
     assert!(json.contains("\"event_type\":\"CREATE\""));
     assert!(json.contains("\"path\":\"/a/b\""));
     assert!(json.contains("\"pid\":99"));
     assert!(json.contains("\"cmd\":\"test_cmd\""));
+    assert!(json.contains("\"group\":\"_global\""));
     assert!(json.contains("\"user\":\"test_user\""));
     assert!(json.contains("\"file_size\":42"));
     assert!(json.contains("\"ppid\":7"));

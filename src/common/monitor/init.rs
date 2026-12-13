@@ -7,7 +7,7 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 
 use super::factory::{FanotifyFactory, GROUP_INIT_FLAGS, UNLIMITED_MARKS};
-use super::{EventReceiver, EventSender, FileLogWriter, Monitor};
+use super::{EventLogWriter, EventReceiver, EventSender, Monitor};
 use crate::common::dir_cache;
 use crate::common::fid_parser::{
     DIR_CACHE_CAP, FsGroup, chown_to_user, mark_directory_at, mark_recursive_with_depth,
@@ -320,7 +320,7 @@ impl Monitor {
                 Ok(true) => {}
                 Ok(false) => {
                     eprintln!(
-                        "[WARNING] Log directory '{}' is on a filesystem that does not support\n         ownership changes (e.g. vfat/exfat/NFS). Log files will remain owned by root.\n         Run 'sudo fsmon clean' if you cannot clean logs as a normal user.",
+                        "[WARNING] Log directory '{}' is on a filesystem that does not support\n         ownership changes (e.g. vfat/exfat/NFS). The event stream will remain owned\n         by root; rotate it with the privileges that created it.",
                         dir.display()
                     );
                 }
@@ -346,7 +346,7 @@ impl Monitor {
 
     /// Print startup status: metrics, active paths, pending paths, cache stats.
     pub(crate) fn print_startup_status(&self, fan_group_count: usize) {
-        println!("Starting file trace monitor...");
+        eprintln!("Starting file trace monitor...");
 
         // Initialize metrics counters
         self.metrics
@@ -357,13 +357,13 @@ impl Monitor {
             .set_reader_groups(self.fanotify.groups.len() as i64);
 
         if !self.canonical_paths.is_empty() {
-            println!("Active paths ({} fd(s)):", fan_group_count);
+            eprintln!("Active paths ({} fd(s)):", fan_group_count);
             for (path, opts) in &self.monitored_entries {
                 let label = match opts.cmd {
                     Some(ref name) => format!("[{}]", name),
                     None => "[global]".to_string(),
                 };
-                println!("  {} {}", label, path.display());
+                eprintln!("  {} {}", label, path.display());
             }
         }
         if self.debug {
@@ -400,7 +400,7 @@ impl Monitor {
             );
         }
         if !self.inotify_state.pending_paths.is_empty() {
-            println!("Pending paths (waiting for directory creation):");
+            eprintln!("Pending paths (waiting for directory creation):");
             let mut by_cmd: std::collections::BTreeMap<Option<String>, Vec<&PathBuf>> =
                 std::collections::BTreeMap::new();
             for (path, entry) in &self.inotify_state.pending_paths {
@@ -419,13 +419,13 @@ impl Monitor {
                     None => "[global]".to_string(),
                 };
                 for path in paths {
-                    println!("  {} {}", label, path.display());
+                    eprintln!("  {} {}", label, path.display());
                 }
             }
         }
     }
 
-    /// Spawn reader tasks and file writer. Returns (event_rx, dir_cache).
+    /// Spawn reader tasks and event writer. Returns (event_rx, dir_cache).
     pub(crate) fn spawn_tasks(&mut self) -> (EventReceiver, dir_cache::DirCache) {
         // Spawn one reader task per FsGroup
         let (event_tx, event_rx) = match self.cache_config.channel_capacity {
@@ -449,16 +449,15 @@ impl Monitor {
             self.spawn_fd_reader(key);
         }
 
-        // Spawn file writer task
+        // Spawn the single-file event writer
         let fw_log_dir = self.log_dir.clone();
         let fw_debug = self.debug;
-        let fw_local = self.local_time;
         let fw_metrics = self.metrics.clone();
         if let Some(fw_log_dir) = fw_log_dir
             && let Some(ref tx) = self.event_stream_tx
         {
             let fw_rx = tx.subscribe();
-            let fw = FileLogWriter::new(fw_log_dir, fw_debug, fw_local, fw_metrics);
+            let fw = EventLogWriter::new(fw_log_dir, fw_debug, fw_metrics);
             tokio::spawn(async move {
                 fw.run(fw_rx).await;
             });

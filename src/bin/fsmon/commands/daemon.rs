@@ -14,7 +14,6 @@ pub struct DaemonOptions {
     pub debug: bool,
     pub cli_cache: CliCacheOverride,
     pub disk_min_free: Option<String>,
-    pub local_time: bool,
     pub metrics_interval: Option<u64>,
     pub watchdog_interval: Option<u64>,
     pub watchdog_multiplier: Option<u64>,
@@ -25,7 +24,6 @@ pub async fn cmd_daemon(opts: DaemonOptions) -> Result<()> {
         debug,
         cli_cache,
         disk_min_free,
-        local_time,
         metrics_interval,
         watchdog_interval,
         watchdog_multiplier,
@@ -69,9 +67,9 @@ pub async fn cmd_daemon(opts: DaemonOptions) -> Result<()> {
     // Log path comes purely from config
     let log_path = cfg.logging.path.clone();
     if let Some(ref p) = log_path {
-        eprintln!("  Event logs:     {}", p.display());
+        eprintln!("  Event stream:   {}/events.jsonl", p.display());
     } else {
-        eprintln!("  Event logs:     disabled (path not configured)");
+        eprintln!("  Event stream:   disabled (path not configured)");
     }
     eprintln!(
         "  Singleton lock: {}",
@@ -113,6 +111,11 @@ pub async fn cmd_daemon(opts: DaemonOptions) -> Result<()> {
     let metrics_interval = metrics_interval
         .or(cfg.daemon.as_ref().and_then(|d| d.metrics_interval))
         .filter(|&n| n > 0);
+    let chain_global = cfg
+        .daemon
+        .as_ref()
+        .and_then(|d| d.chain_global)
+        .unwrap_or(true);
 
     // Merge cache config: CLI > fsmon.toml > code defaults
     let cache_cfg = cfg
@@ -188,7 +191,7 @@ pub async fn cmd_daemon(opts: DaemonOptions) -> Result<()> {
     let log_dir = log_path;
     if debug {
         eprintln!(
-            "{}[DEBUG]{}   local logging:      {}",
+            "{}[DEBUG]{}   event stream:       {}",
             YELLOW,
             RESET,
             if log_dir.is_some() {
@@ -196,6 +199,10 @@ pub async fn cmd_daemon(opts: DaemonOptions) -> Result<()> {
             } else {
                 "disabled"
             }
+        );
+        eprintln!(
+            "{}[DEBUG]{}   chain_global:       {}",
+            YELLOW, RESET, chain_global
         );
     }
     let mut monitor = match Monitor::new(fsmon::common::monitor::MonitorConfig {
@@ -208,7 +215,7 @@ pub async fn cmd_daemon(opts: DaemonOptions) -> Result<()> {
         cache_config: Some(cache_cfg),
         disk_min_free,
         subscribe_buf: Some(subscribe_buf),
-        local_time: local_time || cfg.logging.local_time.unwrap_or(false),
+        chain_global,
         metrics_interval,
         watchdog_interval,
     }) {

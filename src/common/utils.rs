@@ -1,31 +1,8 @@
 use std::path::Path;
 
 pub use sizefilter::{SizeFilter, SizeOp, format_size, parse_size, parse_size_filter};
-pub use timefilter::{
-    TimeFilter, TimeOp, format_datetime, parse_time, parse_time_at, parse_time_filter,
-    parse_time_now,
-};
 
 use proc_tree::{ProcessTracker, Tgid};
-
-/// Extension trait for lower/upper-bound classification of time filters.
-pub trait TimeFilterExt {
-    /// Check if this filter is a lower bound (Gt or Ge).
-    fn is_lower_bound(&self) -> bool;
-
-    /// Check if this filter is an upper bound (Lt or Le).
-    fn is_upper_bound(&self) -> bool;
-}
-
-impl TimeFilterExt for TimeFilter {
-    fn is_lower_bound(&self) -> bool {
-        matches!(self.op(), TimeOp::Gt | TimeOp::Ge)
-    }
-
-    fn is_upper_bound(&self) -> bool {
-        matches!(self.op(), TimeOp::Lt | TimeOp::Le)
-    }
-}
 
 /// Threshold for disk space pre-check.
 /// `Percent(pct)` — warn when free space drops below `pct`% of total.
@@ -158,143 +135,9 @@ fn read_file_owner(path: &Path) -> Option<String> {
     Some(uid_to_username(metadata.uid()))
 }
 
-/// Convert a monitored path to a deterministic, fixed-length log filename.
-/// Resolve log filename from cmd name.
-/// `"_global"` → `"_global_log.jsonl"`, `"openclaw"` → `"openclaw_log.jsonl"`.
-pub fn cmd_to_log_name(cmd: &str) -> String {
-    // Replace path separators and other filesystem-unsafe characters with underscores.
-    // This is necessary because cmd may be a full cmdline like
-    // "bun /home/user/.bun/bin/pi" which contains '/'.
-    let safe = cmd.replace('/', "_");
-    format!("{}_log.jsonl", safe)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jiff::{SignedDuration, Timestamp};
-
-    #[test]
-    fn test_parse_time_relative_hours() {
-        let now = Timestamp::now();
-        let parsed = parse_time_at("1h", now).unwrap();
-        assert_eq!(now.duration_since(parsed), SignedDuration::from_hours(1));
-    }
-
-    #[test]
-    fn test_parse_time_relative_minutes() {
-        let now = Timestamp::now();
-        let parsed = parse_time_at("30m", now).unwrap();
-        assert_eq!(now.duration_since(parsed), SignedDuration::from_mins(30));
-    }
-
-    #[test]
-    fn test_parse_time_relative_days() {
-        let now = Timestamp::now();
-        let parsed = parse_time_at("7d", now).unwrap();
-        assert_eq!(now.duration_since(parsed), SignedDuration::from_hours(168));
-    }
-
-    #[test]
-    fn test_parse_time_relative_seconds() {
-        let now = Timestamp::now();
-        let parsed = parse_time_at("30s", now).unwrap();
-        assert_eq!(now.duration_since(parsed), SignedDuration::from_secs(30));
-    }
-
-    #[test]
-    fn test_parse_time_relative_hr_min_suffix() {
-        let now = Timestamp::now();
-        let parsed = parse_time_at("2hr", now).unwrap();
-        assert_eq!(now.duration_since(parsed), SignedDuration::from_hours(2));
-
-        let parsed = parse_time_at("15min", now).unwrap();
-        assert_eq!(now.duration_since(parsed), SignedDuration::from_mins(15));
-    }
-
-    #[test]
-    fn test_parse_time_absolute_datetime() {
-        let parsed = parse_time("2024-05-01 10:00").unwrap();
-        assert_eq!(parsed.to_string(), "2024-05-01T10:00:00Z");
-    }
-
-    #[test]
-    fn test_parse_time_absolute_with_seconds() {
-        let parsed = parse_time("2024-12-25 15:30:45").unwrap();
-        assert_eq!(parsed.to_string(), "2024-12-25T15:30:45Z");
-    }
-
-    #[test]
-    fn test_parse_time_absolute_date_only() {
-        let parsed = parse_time("2024-01-15").unwrap();
-        assert_eq!(parsed.to_string(), "2024-01-15T00:00:00Z");
-    }
-
-    #[test]
-    fn test_parse_time_invalid() {
-        assert!(parse_time("invalid").is_err());
-        assert!(parse_time("2024-13-01 10:00").is_err());
-        assert!(parse_time("abc").is_err());
-        assert!(parse_time("2h").is_err());
-    }
-
-    // ---- parse_time_filter tests ----
-
-    #[test]
-    fn test_parse_time_filter_gt() {
-        let f = parse_time_filter(">1h").unwrap();
-        assert_eq!(f.op(), TimeOp::Gt);
-        assert_eq!(f.span(), Some(SignedDuration::from_hours(1)));
-        assert!(f.is_relative());
-    }
-
-    #[test]
-    fn test_parse_time_filter_ge() {
-        let f = parse_time_filter(">=7d").unwrap();
-        assert_eq!(f.op(), TimeOp::Ge);
-        assert_eq!(f.span(), Some(SignedDuration::from_hours(168)));
-    }
-
-    #[test]
-    fn test_parse_time_filter_lt() {
-        let f = parse_time_filter("<2026-05-01").unwrap();
-        assert_eq!(f.op(), TimeOp::Lt);
-        assert_eq!(
-            f.time(),
-            Some("2026-05-01T00:00:00Z".parse::<Timestamp>().unwrap())
-        );
-    }
-
-    #[test]
-    fn test_parse_time_filter_le() {
-        let f = parse_time_filter("<=30m").unwrap();
-        assert_eq!(f.op(), TimeOp::Le);
-        assert_eq!(f.span(), Some(SignedDuration::from_mins(30)));
-    }
-
-    #[test]
-    fn test_parse_time_filter_eq_unsupported() {
-        assert!(parse_time_filter("=2026-05-01 10:00").is_err());
-    }
-
-    #[test]
-    fn test_parse_time_filter_no_operator_errors() {
-        assert!(parse_time_filter("1h").is_err());
-        assert!(parse_time_filter("30d").is_err());
-        assert!(parse_time_filter("2026-05-01").is_err());
-    }
-
-    #[test]
-    fn test_parse_time_filter_invalid() {
-        assert!(parse_time_filter(">abc").is_err());
-        assert!(parse_time_filter(">=").is_err());
-    }
-
-    #[test]
-    fn test_format_datetime() {
-        let dt = "2024-05-01T10:30:45Z".parse::<Timestamp>().unwrap();
-        assert_eq!(format_datetime(&dt), "2024-05-01T10:30:45Z");
-    }
 
     // -- cross-crate integration tests --
 
@@ -316,20 +159,6 @@ mod tests {
         }
         let err = returns_anyhow().unwrap_err();
         assert!(err.to_string().contains("invalid number"));
-    }
-
-    #[test]
-    fn time_filter_now_uses_timeop() {
-        // After timefilter integration, TimeFilter uses TimeOp not SizeOp
-        fn check_op(op: TimeOp) -> bool {
-            matches!(op, TimeOp::Gt | TimeOp::Ge | TimeOp::Lt | TimeOp::Le)
-        }
-        assert!(check_op(TimeOp::Gt));
-        assert!(check_op(TimeOp::Le));
-
-        let tf = parse_time_filter(">=1h").unwrap();
-        assert!(tf.is_relative());
-        assert!(matches!(tf.op(), TimeOp::Ge));
     }
 
     #[test]
