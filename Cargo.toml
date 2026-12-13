@@ -17,7 +17,6 @@ include = [
     "Cargo.lock",
     "LICENSE",
     "README.md",
-    "README.zh-CN.md",
     "src/",
     "CHANGELOG.md",
     "tests/",
