@@ -154,6 +154,24 @@ pub struct HealthInfo {
     /// is a dropped event rather than a privileged call that failed.
     #[serde(default)]
     pub dir_cache_misses: u64,
+    /// Raw events that produced a usable record.
+    #[serde(default)]
+    pub reader_decoded: u64,
+    /// Events the reader dropped because their path could not be recovered.
+    #[serde(default)]
+    pub events_dropped_no_path: u64,
+    /// `FAN_Q_OVERFLOW` episodes; each means an unknown number of events died.
+    #[serde(default)]
+    pub fanotify_overflows: u64,
+    /// Renames where exactly one half could be placed on a path.
+    #[serde(default)]
+    pub rename_sides_missing: u64,
+    /// Output records missed because the log writer's receiver lagged.
+    #[serde(default)]
+    pub writer_lagged: u64,
+    /// Output records dropped because the disk-retry buffer was full.
+    #[serde(default)]
+    pub disk_dropped: u64,
     /// Whether the privileged fanotify factory subprocess is still running.
     #[serde(default)]
     pub factory_alive: bool,
@@ -402,6 +420,12 @@ mod tests {
             ],
             unprivileged: false,
             dir_cache_misses: 7,
+            reader_decoded: 42,
+            events_dropped_no_path: 1,
+            fanotify_overflows: 0,
+            rename_sides_missing: 2,
+            writer_lagged: 3,
+            disk_dropped: 4,
             factory_alive: true,
         };
         let resp = SocketResponse::Health(health);

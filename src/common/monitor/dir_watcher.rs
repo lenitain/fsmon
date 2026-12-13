@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::common::dir_cache;
 use crate::common::fid_parser::{
-    mark_directory_at, mark_recursive_with_depth, open_dir_safe, path_mask_from_options,
+    mark_directory_at, mark_mask_from_options, mark_recursive_with_depth, open_dir_safe,
 };
 use crate::common::filters::PathOptions;
 use crate::common::monitored::PathEntry;
@@ -230,6 +230,47 @@ impl Monitor {
             Ok(d) => d,
             Err(_) => return Vec::new(),
         };
+        let matching: Vec<_> = self
+            .matching_opts_for_event(&canonical)
+            .into_iter()
+            .filter(|(root, opts)| opts.recursive && canonical.starts_with(root))
+            .collect();
+        if matching.is_empty() {
+            return Vec::new();
+        }
+        let path_mask = matching
+            .iter()
+            .map(|(_, opts)| mark_mask_from_options(opts))
+            .fold(0, |a, b| a | b);
+        if path_mask == 0 {
+            return Vec::new();
+        }
+
+        // max_depth is relative to each monitored root. A new directory at
+        // depth d may consume d levels, so only the remaining levels apply.
+        // With several matching roots, the least restrictive remaining limit
+        // wins; output filtering still applies each root's own rule.
+        let mut remaining = Vec::new();
+        for (root, opts) in &matching {
+            let depth = canonical
+                .strip_prefix(root)
+                .map(|p| p.components().count() as u32)
+                .unwrap_or(0);
+            match opts.max_depth {
+                None => remaining.push(None),
+                Some(max) if depth <= max => remaining.push(Some(max - depth)),
+                Some(_) => {}
+            }
+        }
+        if remaining.is_empty() {
+            return Vec::new();
+        }
+        let max_depth = if remaining.iter().any(Option::is_none) {
+            None
+        } else {
+            remaining.iter().filter_map(|d| *d).max()
+        };
+
         let Some((gi, _)) = self
             .fanotify
             .groups
@@ -238,18 +279,6 @@ impl Monitor {
         else {
             return Vec::new();
         };
-        let path_mask = self
-            .monitored_entries
-            .iter()
-            .map(|(_, o)| path_mask_from_options(o))
-            .fold(0, |a, b| a | b);
-        // Get the minimum max_depth from all monitored entries (most restrictive).
-        // None means unlimited, so we only set a limit if ALL entries have a limit.
-        let max_depth = self
-            .monitored_entries
-            .iter()
-            .filter_map(|(_, o)| o.max_depth)
-            .min();
 
         debug_log!(
             self.debug,

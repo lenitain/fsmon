@@ -187,6 +187,20 @@ pub struct MetricsRegistry {
     /// preserved by the library rather than dropped, but fsmon still cannot
     /// interpret them, so they are counted instead of vanishing.
     unparsed_info_records: Arc<AtomicU64>,
+    /// Raw fanotify events that produced at least one usable record.
+    reader_decoded: Arc<AtomicU64>,
+    /// Events the reader dropped because no path could be recovered.
+    dropped_no_path: Arc<AtomicU64>,
+    /// `FAN_Q_OVERFLOW` records.  One record means an unknown number of events
+    /// were lost, so this is an episode count, not an event count.
+    fanotify_overflows: Arc<AtomicU64>,
+    /// Rename events where exactly one half's parent handle was missing.
+    rename_sides_missing: Arc<AtomicU64>,
+    /// Output records the log writer missed because its broadcast receiver
+    /// lagged.
+    writer_lagged: Arc<AtomicU64>,
+    /// Output records dropped because the disk-retry buffer was full.
+    disk_dropped: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for MetricsRegistry {
@@ -199,6 +213,12 @@ impl std::fmt::Debug for MetricsRegistry {
             .field("disk_buffer_events", &self.disk_buffer_events)
             .field("unresolved_renames", &self.unresolved_renames)
             .field("unparsed_info_records", &self.unparsed_info_records)
+            .field("reader_decoded", &self.reader_decoded)
+            .field("dropped_no_path", &self.dropped_no_path)
+            .field("fanotify_overflows", &self.fanotify_overflows)
+            .field("rename_sides_missing", &self.rename_sides_missing)
+            .field("writer_lagged", &self.writer_lagged)
+            .field("disk_dropped", &self.disk_dropped)
             .finish()
     }
 }
@@ -219,6 +239,12 @@ impl MetricsRegistry {
             disk_buffer_events: IntGauge::new(enabled),
             unresolved_renames: Arc::new(AtomicU64::new(0)),
             unparsed_info_records: Arc::new(AtomicU64::new(0)),
+            reader_decoded: Arc::new(AtomicU64::new(0)),
+            dropped_no_path: Arc::new(AtomicU64::new(0)),
+            fanotify_overflows: Arc::new(AtomicU64::new(0)),
+            rename_sides_missing: Arc::new(AtomicU64::new(0)),
+            writer_lagged: Arc::new(AtomicU64::new(0)),
+            disk_dropped: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -290,6 +316,54 @@ impl MetricsRegistry {
 
     pub fn unparsed_info_records(&self) -> u64 {
         self.unparsed_info_records.load(Ordering::Relaxed)
+    }
+
+    pub fn add_reader_decoded(&self, n: u64) {
+        self.reader_decoded.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn reader_decoded(&self) -> u64 {
+        self.reader_decoded.load(Ordering::Relaxed)
+    }
+
+    pub fn add_events_dropped_no_path(&self, n: u64) {
+        self.dropped_no_path.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn events_dropped_no_path(&self) -> u64 {
+        self.dropped_no_path.load(Ordering::Relaxed)
+    }
+
+    pub fn add_fanotify_overflows(&self, n: u64) {
+        self.fanotify_overflows.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn fanotify_overflows(&self) -> u64 {
+        self.fanotify_overflows.load(Ordering::Relaxed)
+    }
+
+    pub fn add_rename_sides_missing(&self, n: u64) {
+        self.rename_sides_missing.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn rename_sides_missing(&self) -> u64 {
+        self.rename_sides_missing.load(Ordering::Relaxed)
+    }
+
+    pub fn add_writer_lagged(&self, n: u64) {
+        self.writer_lagged.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn writer_lagged(&self) -> u64 {
+        self.writer_lagged.load(Ordering::Relaxed)
+    }
+
+    pub fn add_disk_dropped(&self, n: u64) {
+        self.disk_dropped.fetch_add(n, Ordering::Relaxed);
+    }
+
+    pub fn disk_dropped(&self) -> u64 {
+        self.disk_dropped.load(Ordering::Relaxed)
     }
 }
 

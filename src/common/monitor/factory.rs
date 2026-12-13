@@ -830,9 +830,22 @@ impl FanotifyFactory {
         self.request_mark(fan_fd, dir_fds, fanotify_fid::consts::FAN_MARK_ADD, mask)
     }
 
-    /// Remove the inode marks on the directories `dir_fds` name.
-    pub(crate) fn remove_marks(&self, fan_fd: &OwnedFd, dir_fds: &[BorrowedFd<'_>]) -> Result<()> {
-        self.request_mark(fan_fd, dir_fds, fanotify_fid::consts::FAN_MARK_REMOVE, 0)
+    /// Remove the mask bits `mask` from the inode marks on `dir_fds`.
+    ///
+    /// The kernel rejects `FAN_MARK_REMOVE` with an empty mask (`EINVAL`), so
+    /// there is no "remove the whole mark" mask value: a caller that owns the
+    /// entire mask passes that mask here, and the kernel destroys the mark once
+    /// no bits remain.  Removing a subset leaves the other bits in place.
+    pub(crate) fn remove_marks(
+        &self,
+        fan_fd: &OwnedFd,
+        dir_fds: &[BorrowedFd<'_>],
+        mask: u64,
+    ) -> Result<()> {
+        if mask == 0 {
+            bail!("refusing to remove an empty fanotify mask");
+        }
+        self.request_mark(fan_fd, dir_fds, fanotify_fid::consts::FAN_MARK_REMOVE, mask)
     }
 
     fn request_mark(
@@ -1025,6 +1038,7 @@ mod tests {
         while start.elapsed() < Duration::from_secs(3) {
             let events = read_fid_events_cached(&fan_fd, &cache, &mut buf);
             if events
+                .events
                 .iter()
                 .any(|e| e.path.to_string_lossy().ends_with("hello.txt"))
             {
@@ -1036,6 +1050,99 @@ mod tests {
 
         assert!(seen_path, "expected a resolvable event for hello.txt");
         assert!(factory.is_alive(), "factory alive after event delivery");
+    }
+
+    /// Removing a subset of the mask must actually reach the kernel: the
+    /// kernel rejects an empty `FAN_MARK_REMOVE`, and a wrapper that passes
+    /// zero would leave every mark in place while reporting success.
+    #[test]
+    fn factory_removes_mask_bits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = DirCache::new(1024, Duration::from_secs(60));
+        cache_dir_handle(&cache, dir.path());
+
+        let factory = FanotifyFactory::spawn().expect("spawn fanotify factory");
+        let dir_fd = open_dir_safe(dir.path()).expect("open watched dir");
+        let mask = fanotify_fid::consts::FAN_CREATE
+            | fanotify_fid::consts::FAN_DELETE
+            | fanotify_fid::consts::FAN_EVENT_ON_CHILD
+            | fanotify_fid::consts::FAN_ONDIR;
+        let fan_fd = factory
+            .create_group_and_mark(&dir_fd, GROUP_INIT_FLAGS, mask)
+            .expect("factory creates group");
+
+        assert!(
+            factory.remove_marks(&fan_fd, &[dir_fd.as_fd()], 0).is_err(),
+            "an empty remove mask must be rejected before the syscall"
+        );
+
+        let mut buf = vec![0u8; 8192];
+        let mut wait = |name: &str, bit: u64, timeout: Duration| -> bool {
+            let start = Instant::now();
+            while start.elapsed() < timeout {
+                let batch = read_fid_events_cached(&fan_fd, &cache, &mut buf);
+                for event in batch.events {
+                    if event.mask & bit != 0
+                        && event.path.file_name().and_then(|n| n.to_str()) == Some(name)
+                    {
+                        return true;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            false
+        };
+
+        std::fs::write(dir.path().join("a"), b"a").expect("create a");
+        assert!(wait(
+            "a",
+            fanotify_fid::consts::FAN_CREATE,
+            Duration::from_secs(3)
+        ));
+
+        factory
+            .remove_marks(&fan_fd, &[dir_fd.as_fd()], fanotify_fid::consts::FAN_CREATE)
+            .expect("remove CREATE");
+
+        std::fs::write(dir.path().join("b"), b"b").expect("create b");
+        assert!(
+            !wait(
+                "b",
+                fanotify_fid::consts::FAN_CREATE,
+                Duration::from_millis(250)
+            ),
+            "CREATE must be gone from the kernel mask"
+        );
+        std::fs::remove_file(dir.path().join("b")).expect("delete b");
+        assert!(
+            wait(
+                "b",
+                fanotify_fid::consts::FAN_DELETE,
+                Duration::from_secs(3)
+            ),
+            "DELETE must still be in the kernel mask"
+        );
+
+        factory
+            .remove_marks(
+                &fan_fd,
+                &[dir_fd.as_fd()],
+                fanotify_fid::consts::FAN_DELETE
+                    | fanotify_fid::consts::FAN_EVENT_ON_CHILD
+                    | fanotify_fid::consts::FAN_ONDIR,
+            )
+            .expect("remove the remaining bits");
+
+        std::fs::write(dir.path().join("c"), b"c").expect("create c");
+        std::fs::remove_file(dir.path().join("c")).expect("delete c");
+        assert!(
+            !wait(
+                "c",
+                fanotify_fid::consts::FAN_CREATE | fanotify_fid::consts::FAN_DELETE,
+                Duration::from_millis(250)
+            ),
+            "the mark must be destroyed once every bit was removed"
+        );
     }
 
     /// A request after the factory is gone must fail cleanly instead of
@@ -1172,7 +1279,10 @@ mod tests {
         let started = Instant::now();
         let mut delivered = false;
         while started.elapsed() < Duration::from_secs(3) {
-            if !read_fid_events_cached(&fan_fd, &cache, &mut buf).is_empty() {
+            if !read_fid_events_cached(&fan_fd, &cache, &mut buf)
+                .events
+                .is_empty()
+            {
                 delivered = true;
                 break;
             }

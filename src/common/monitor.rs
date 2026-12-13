@@ -158,6 +158,19 @@ pub(crate) struct FanotifyState {
     pub factory: Option<std::sync::Arc<FanotifyFactory>>,
 }
 
+/// Temporary fanotify mark on the parent directory of a pending path.
+///
+/// The mask is the union of the target's configured masks at the time the mark
+/// was placed.  Keeping it lets removal subtract exactly what this owner
+/// added, instead of guessing from the target's options later.
+#[derive(Clone)]
+pub(crate) struct TempParentMark {
+    /// Canonical parent directory.  The mark lives on this inode.
+    pub parent: PathBuf,
+    pub group: FsGroupKey,
+    pub mask: u64,
+}
+
 /// Inotify state: watches for pending paths and new subdirectory detection.
 pub(crate) struct InotifyState {
     /// inotify instance watching parent dirs of pending paths.
@@ -167,7 +180,7 @@ pub(crate) struct InotifyState {
     /// Paths that didn't exist at add/startup time, retried on directory creation.
     pub pending_paths: Vec<(PathBuf, PathEntry)>,
     /// Temporary fanotify marks on parent directories of deleted-and-pending paths.
-    pub temp_parent_marks: HashMap<PathBuf, (PathBuf, FsGroupKey)>,
+    pub temp_parent_marks: HashMap<PathBuf, TempParentMark>,
 }
 
 /// Process tree state (event-driven, RUN-23): the tracker plus the cn_proc
@@ -176,6 +189,8 @@ pub(crate) struct ProcessState {
     pub tracker: Option<ProcessTracker>,
     pub source: Option<SourceId>,
     pub mapper: proc_cache::EventMapper,
+    /// fsmon-owned attribution snapshots, keyed by process generation.
+    pub attribution: crate::common::attribution::AttributionStore,
 }
 
 // ---- Monitor ----
@@ -360,6 +375,7 @@ impl Monitor {
                 tracker: None,
                 source: None,
                 mapper: proc_cache::EventMapper::new(),
+                attribution: crate::common::attribution::AttributionStore::default(),
             },
             file_size_cache: LruCache::new(
                 NonZeroUsize::new(cache_config.file_size_capacity).unwrap(),
@@ -547,7 +563,7 @@ impl Monitor {
                 } => {
                     let report = self.collect_metrics(&dir_cache);
                     eprintln!(
-                        "[metrics] uptime={}s rss={:.1}MB caches(d/p/f)={}/{}/{} dirmiss={} readers={}/{}/{} subs={} paths={} pending={} disk_buf={} lost(rename/unparsed)={}/{} unpriv={}",
+                        "[metrics] uptime={}s rss={:.1}MB caches(d/p/f)={}/{}/{} dirmiss={} readers={}/{}/{} subs={} paths={} pending={} disk_buf={} decoded={} lost(path/overflow/rename/side/unparsed)={}/{}/{}/{}/{} writer_lost={} disk_lost={} unpriv={}",
                         report.uptime_secs,
                         report.rss_mb,
                         report.dir_cache_entries,
@@ -561,8 +577,14 @@ impl Monitor {
                         report.monitored_paths,
                         report.pending_paths,
                         report.disk_buffer_events,
+                        report.reader_decoded,
+                        report.events_dropped_no_path,
+                        report.fanotify_overflows,
                         report.events_unresolved_rename,
+                        report.rename_sides_missing,
                         report.unparsed_info_records,
+                        report.writer_lagged,
+                        report.disk_dropped,
                         report.unprivileged,
                     );
                 }
@@ -652,6 +674,12 @@ impl Monitor {
             disk_buffer_events: self.metrics.disk_buffer_events() as u64,
             events_unresolved_rename: self.metrics.events_unresolved_rename(),
             unparsed_info_records: self.metrics.unparsed_info_records(),
+            reader_decoded: self.metrics.reader_decoded(),
+            events_dropped_no_path: self.metrics.events_dropped_no_path(),
+            fanotify_overflows: self.metrics.fanotify_overflows(),
+            rename_sides_missing: self.metrics.rename_sides_missing(),
+            writer_lagged: self.metrics.writer_lagged(),
+            disk_dropped: self.metrics.disk_dropped(),
             unprivileged: !self.privileged,
         }
     }
@@ -685,9 +713,12 @@ impl Monitor {
         };
         let src = self.proc.source.unwrap_or(SourceId(1));
         let mapper = &mut self.proc.mapper;
+        let attribution = &mut self.proc.attribution;
         loop {
             match conn.recv_raw(proc_buf) {
-                Ok(n) => proc_cache::handle_proc_events(tracker, src, mapper, proc_buf, n),
+                Ok(n) => {
+                    proc_cache::handle_proc_events(tracker, src, mapper, attribution, proc_buf, n)
+                }
                 Err(proc_connector::Error::WouldBlock) => break,
                 Err(proc_connector::Error::Interrupted) => continue,
                 Err(e) => {
@@ -808,6 +839,12 @@ pub(crate) struct MetricsReport {
     pub events_unresolved_rename: u64,
     /// Info records with no typed field — preserved by the parser, unread by us.
     pub unparsed_info_records: u64,
+    pub reader_decoded: u64,
+    pub events_dropped_no_path: u64,
+    pub fanotify_overflows: u64,
+    pub rename_sides_missing: u64,
+    pub writer_lagged: u64,
+    pub disk_dropped: u64,
     /// True when the daemon lacks CAP_SYS_ADMIN, so pid attribution degrades.
     pub unprivileged: bool,
 }

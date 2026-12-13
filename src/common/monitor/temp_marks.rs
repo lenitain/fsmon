@@ -1,14 +1,13 @@
-use std::os::fd::AsRawFd;
 use std::path::Path;
 
 use crate::debug_log;
 
 use crate::common::fid_parser::{
-    FsGroup, mark_directory_at, open_dir_safe, path_mask_from_options, unmark_directory_at,
+    FsGroup, mark_directory_at, mark_mask_from_options, open_dir_safe,
 };
 use crate::common::filters::PathOptions;
 
-use super::Monitor;
+use super::{Monitor, TempParentMark};
 
 impl Monitor {
     /// Add a temporary fanotify inode mark on the nearest existing ancestor
@@ -44,8 +43,8 @@ impl Monitor {
 
         let path_mask: u64 = saved_entries
             .iter()
-            .map(|(_, o)| path_mask_from_options(o))
-            .chain(pending_opts.iter().map(path_mask_from_options))
+            .map(|(_, o)| mark_mask_from_options(o))
+            .chain(pending_opts.iter().map(mark_mask_from_options))
             .fold(0, |a, b| a | b);
 
         if path_mask == 0 {
@@ -102,9 +101,14 @@ impl Monitor {
             canonical.display(),
             target_path.display()
         );
-        self.inotify_state
-            .temp_parent_marks
-            .insert(target_path.to_path_buf(), (parent, group_key));
+        self.inotify_state.temp_parent_marks.insert(
+            target_path.to_path_buf(),
+            TempParentMark {
+                parent: canonical,
+                group: group_key,
+                mask: path_mask,
+            },
+        );
         true
     }
 
@@ -123,34 +127,39 @@ impl Monitor {
     }
 
     /// Remove a single temporary parent mark and tear down its fanotify resources.
-    fn remove_temp_parent_mark(&mut self, target_path: &Path) {
-        let Some((parent, key)) = self.inotify_state.temp_parent_marks.remove(target_path) else {
+    pub(crate) fn remove_temp_parent_mark(&mut self, target_path: &Path) {
+        let Some(mark) = self
+            .inotify_state
+            .temp_parent_marks
+            .get(target_path)
+            .cloned()
+        else {
             return;
         };
 
-        let canonical = parent.canonicalize().unwrap_or_else(|_| parent.clone());
-        let factory = self.fanotify.factory.clone();
+        // The temp mark is one owner among others on the parent inode. Compute
+        // the union with and without it, and remove only what this owner added.
+        let old_mask = self.mask_for_inode(&self.monitored_entries, &mark.parent, mark.group);
+        self.inotify_state.temp_parent_marks.remove(target_path);
+        let new_mask = self.mask_for_inode(&self.monitored_entries, &mark.parent, mark.group);
+        self.apply_mask_delta(&mark.parent, mark.group, old_mask, new_mask);
 
-        let fan_fd_raw = self.fanotify.groups.get(key).map(|g| g.fan_fd.as_raw_fd());
-        if let (Some(factory), Some(raw), Some(group)) =
-            (factory.as_ref(), fan_fd_raw, self.fanotify.groups.get(key))
-        {
-            if let Ok(dir_fd) = open_dir_safe(&canonical) {
-                let _ = unmark_directory_at(factory, &group.fan_fd, &dir_fd);
-            }
-            debug_log!(self.debug, "temp parent mark removed (fd {})", raw);
-        }
-
-        if let Some(group) = self.fanotify.groups.get_mut(key) {
+        if let Some(group) = self.fanotify.groups.get_mut(mark.group) {
             group.ref_count = group.ref_count.saturating_sub(1);
         }
         if self
             .fanotify
             .groups
-            .get(key)
+            .get(mark.group)
             .is_some_and(|g| g.ref_count == 0)
         {
-            self.fanotify.groups.remove(key);
+            self.fanotify.groups.remove(mark.group);
         }
+        debug_log!(
+            self.debug,
+            "temp parent mark removed: {} (for {})",
+            mark.parent.display(),
+            target_path.display()
+        );
     }
 }

@@ -51,6 +51,12 @@ impl Monitor {
             readers,
             unprivileged: !self.privileged,
             dir_cache_misses: self.fanotify.dir_cache.misses(),
+            reader_decoded: self.metrics.reader_decoded(),
+            events_dropped_no_path: self.metrics.events_dropped_no_path(),
+            fanotify_overflows: self.metrics.fanotify_overflows(),
+            rename_sides_missing: self.metrics.rename_sides_missing(),
+            writer_lagged: self.metrics.writer_lagged(),
+            disk_dropped: self.metrics.disk_dropped(),
             factory_alive: self.fanotify.factory.as_ref().is_some_and(|f| f.is_alive()),
         })
     }
@@ -116,6 +122,7 @@ impl Monitor {
                 if let Err(e) = security::check_path_allowed(&path, &[]) {
                     return Err(SocketError::Permanent(e));
                 }
+                let (_original, path) = crate::common::filters::resolve_recursion_check(&path);
 
                 let track_cmd = track_cmd.as_deref().and_then(|c| {
                     if c == crate::common::monitored::CMD_GLOBAL {
@@ -124,15 +131,17 @@ impl Monitor {
                         Some(c.to_string())
                     }
                 });
+                // Capture the pre-replace owner set before the old (path, cmd)
+                // pair leaves `monitored_entries`. The add path uses it to
+                // remove mask bits the replacement no longer wants.
+                let previous_entries = if self.paths.contains(&path) {
+                    Some(self.monitored_entries.clone())
+                } else {
+                    None
+                };
                 // Remove only this (path, cmd) pair, not other cmd groups for same path
                 self.monitored_entries
                     .retain(|(p, o)| !(p == &path && o.cmd == track_cmd));
-                let has_other_cmds = self.monitored_entries.iter().any(|(p, _)| p == &path);
-                if !has_other_cmds {
-                    // No other cmd groups for this path — full teardown + setup
-                    let _ = self.remove_path(&path, None);
-                }
-                // Rebuild fanotify mask: last seen mask stays via path_options
                 let entry = PathEntry {
                     path,
                     recursive,
@@ -142,7 +151,7 @@ impl Monitor {
                     max_depth,
                     symlink_target: None,
                 };
-                match self.add_path(&entry) {
+                match self.add_path_replacing(&entry, previous_entries.as_deref()) {
                     Ok(()) => Ok(SocketResponse::Ok),
                     Err(e) => {
                         // Classify: recursion/conflict errors are permanent (will fail after restart)

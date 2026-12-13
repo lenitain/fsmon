@@ -6,10 +6,12 @@
 
 use proc_connector::{NetlinkMessageIter, ProcConnector, ProcEvent as PcEvent};
 use proc_tree::{
-    BootstrapBuilder, ClockDomain, EventMeta, ExitScope, IdentityEvidence, LifecycleEvent,
-    ProcessMetadata, ProcessTracker, SourceCapabilities, SourceHealth, SourceId, Tgid, Tid,
-    TrackerConfig,
+    BootstrapBuilder, ChangeKind, ClockDomain, EventMeta, ExitScope, IdentityEvidence,
+    LifecycleEvent, ProcessChange, ProcessMetadata, ProcessTracker, SourceCapabilities,
+    SourceHealth, SourceId, Tgid, Tid, TrackerConfig,
 };
+
+use crate::common::attribution::AttributionStore;
 
 /// Capability contract for the cn_proc source (registered once).
 pub fn source_capabilities() -> SourceCapabilities {
@@ -126,9 +128,9 @@ impl EventMapper {
 /// (pure; no tracker access). `cursor` comes from the [`EventMapper`].
 fn map_proc_event(ev: &PcEvent, src: SourceId, cursor: u64) -> LifecycleEvent {
     let ts = match ev {
-        PcEvent::Exit { .. } => None,
         PcEvent::Fork { timestamp_ns, .. }
         | PcEvent::Exec { timestamp_ns, .. }
+        | PcEvent::Exit { timestamp_ns, .. }
         | PcEvent::Uid { timestamp_ns, .. }
         | PcEvent::Gid { timestamp_ns, .. }
         | PcEvent::Sid { timestamp_ns, .. }
@@ -174,10 +176,71 @@ fn map_proc_event(ev: &PcEvent, src: SourceId, cursor: u64) -> LifecycleEvent {
     }
 }
 
+/// Apply the tracker's change list to fsmon's attribution mirror.
+///
+/// Kept separate from the netlink parse loop so the exec/image rule can be
+/// exercised without a live connector.
+fn apply_process_changes(
+    tracker: &mut ProcessTracker,
+    attribution: &mut AttributionStore,
+    changes: &[ProcessChange],
+) {
+    for change in changes {
+        let Some(key) = change.key else {
+            continue;
+        };
+        match change.kind {
+            ChangeKind::ProcessAppeared => attribution.appear(key),
+            ChangeKind::ProcessRetired => attribution.retire(key),
+            ChangeKind::ImageChanged => {
+                attribution.invalidate_image(key);
+                // The tracker metadata still holds the pre-exec name; it is
+                // not the new image's name, so do not let the chain fallback
+                // present it as current.
+                tracker.enrich(key, None);
+
+                // The exec event is emitted after the new image is installed,
+                // so reading /proc once here usually captures the new name and
+                // command line before the process can exit.  This is per exec,
+                // not per fork, so it stays off the fork-heavy path.  Read only
+                // while the tracker still considers this generation current;
+                // after an exit, /proc/<pid> may already name a newer process.
+                if tracker.current(key.tgid) == Some(key) {
+                    let proc_root = std::path::Path::new("/proc");
+                    let metadata = proc_tree::read_metadata(proc_root, key.tgid.0);
+                    let cmd = proc_tree::read_cmdline(proc_root, key.tgid.0).unwrap_or_default();
+                    let comm = metadata
+                        .as_ref()
+                        .and_then(|m| m.comm.clone())
+                        .unwrap_or_default();
+                    let uid = metadata.as_ref().and_then(|m| m.uid);
+                    let user = uid
+                        .map(crate::common::utils::uid_to_username)
+                        .unwrap_or_default();
+                    attribution.observe_proc(key, &comm, &cmd, &user);
+                    if !comm.is_empty() || uid.is_some() {
+                        tracker.enrich(
+                            key,
+                            Some(ProcessMetadata {
+                                comm: (!comm.is_empty()).then_some(comm),
+                                uid,
+                            }),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Parse raw proc-connector bytes and drive the tracker's event protocol.
 ///
-/// Lifecycle events are batched into one `apply_events` call (single commit
-/// revision); `Comm` updates attach metadata AFTER the batch (the Spawn
+/// Lifecycle events are batched into one `apply_batch_into` call (single
+/// commit revision), and the returned `ProcessChange`s drive fsmon's
+/// attribution store: appeared generations get an entry, retired generations
+/// move to the bounded history, and an image change invalidates the old
+/// command line. `Comm` updates attach metadata AFTER the batch (the Spawn
 /// event for the same process sits in the batch — enriching before it is
 /// applied would miss the key); per-CPU sequence jumps degrade continuity
 /// via `report_health` (quantified gap); netlink overrun reports a separate
@@ -186,6 +249,7 @@ pub fn handle_proc_events(
     tracker: &mut ProcessTracker,
     src: SourceId,
     mapper: &mut EventMapper,
+    attribution: &mut AttributionStore,
     data: &[u8],
     n: usize,
 ) {
@@ -193,8 +257,10 @@ pub fn handle_proc_events(
     let mut health: Option<SourceHealth> = None;
     // Comm enrichments are applied AFTER the batch: the Spawn event for the
     // same process sits in the batch and is not in the tracker yet, so
-    // `current(tgid)` would miss it during the parse loop.
-    let mut comm_updates: Vec<(Tgid, String)> = Vec::new();
+    // `current(tgid)` would miss it during the parse loop.  Each update keeps
+    // its position so an exec later in the same read can invalidate it.
+    let mut comm_updates: Vec<(usize, Tgid, String)> = Vec::new();
+    let mut exec_indices: Vec<(usize, Tgid)> = Vec::new();
     for msg in NetlinkMessageIter::new(data, n) {
         match msg {
             Ok(Some(ev @ (PcEvent::Fork { .. } | PcEvent::Exec { .. } | PcEvent::Exit { .. }))) => {
@@ -206,6 +272,9 @@ pub fn handle_proc_events(
                 };
                 let (cursor, h) = mapper.cursor(cpu, seq);
                 health = health.or(h);
+                if let PcEvent::Exec { tgid, .. } = &ev {
+                    exec_indices.push((events.len(), Tgid(*tgid)));
+                }
                 events.push(map_proc_event(&ev, src, cursor));
             }
             Ok(Some(PcEvent::Comm {
@@ -224,7 +293,7 @@ pub fn handle_proc_events(
                     .trim_matches('\0')
                     .to_string();
                 if !comm.is_empty() {
-                    comm_updates.push((Tgid(tgid), comm));
+                    comm_updates.push((events.len(), Tgid(tgid), comm));
                 }
                 let _ = pid;
             }
@@ -242,10 +311,21 @@ pub fn handle_proc_events(
         }
     }
     if !events.is_empty() {
-        let _ = tracker.apply_events(src, &events);
+        let mut changes = Vec::new();
+        let _ = tracker.apply_batch_into(events.iter().cloned(), &mut changes);
+        apply_process_changes(tracker, attribution, &changes);
     }
-    for (tgid, comm) in comm_updates {
+    for (index, tgid, comm) in comm_updates {
+        // A rename followed by an exec in the same read describes the old
+        // image. The exec's position makes that ordering visible.
+        if exec_indices
+            .iter()
+            .any(|(exec_index, exec_tgid)| *exec_tgid == tgid && *exec_index >= index)
+        {
+            continue;
+        }
         if let Some(key) = tracker.current(tgid) {
+            attribution.observe_comm(key, &comm);
             tracker.enrich(
                 key,
                 Some(ProcessMetadata {
@@ -310,6 +390,28 @@ mod tests {
                 assert_eq!(meta.cursor, Some(5));
             }
             other => panic!("expected Spawn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exit_maps_the_kernel_timestamp() {
+        let ev = PcEvent::Exit {
+            cpu: 0,
+            seq: 7,
+            pid: 100,
+            tgid: 100,
+            exit_code: 0,
+            exit_signal: 17,
+            parent_pid: 1,
+            parent_tgid: 1,
+            timestamp_ns: 1234,
+        };
+        let mapped = map_proc_event(&ev, SourceId(1), 7);
+        match mapped {
+            LifecycleEvent::Exit { meta, .. } => {
+                assert_eq!(meta.timestamp, Some(1234));
+            }
+            other => panic!("expected Exit, got {other:?}"),
         }
     }
 
@@ -418,5 +520,116 @@ mod tests {
         // Redelivery (seq <= last) is not a gap; the core's dedupe handles it.
         let (_, h4) = m.cursor(0, 7);
         assert!(h4.is_none());
+    }
+
+    #[test]
+    fn exec_clears_the_previous_image_metadata() {
+        let mut t = tracker();
+        let src = boot_source(&mut t);
+        let meta = |cursor: u64, ts: u64| EventMeta {
+            src,
+            epoch: 0,
+            timestamp: Some(ts),
+            clock: ClockDomain::BootMonotonic,
+            cursor: Some(cursor),
+        };
+        for (cursor, ts, child, parent) in [(1, 10, 1, 0), (2, 11, 8_000_000, 1)] {
+            t.apply(&LifecycleEvent::Spawn {
+                meta: meta(cursor, ts),
+                child_tid: Tid(child),
+                child_tgid: Tgid(child),
+                parent_tid: Tid(parent),
+                parent_tgid: Tgid(parent),
+                evidence: IdentityEvidence::Weak,
+            });
+        }
+        let key = t.current(Tgid(8_000_000)).expect("process");
+        t.enrich(
+            key,
+            Some(ProcessMetadata {
+                comm: Some("old-image".into()),
+                uid: Some(0),
+            }),
+        );
+        let mut attribution = AttributionStore::default();
+        attribution.seed(&t);
+        assert_eq!(
+            attribution.get(key).map(|a| a.comm.as_str()),
+            Some("old-image")
+        );
+
+        let mut changes = Vec::new();
+        let _ = t.apply_batch_into(
+            [LifecycleEvent::Exec {
+                meta: meta(3, 12),
+                tid: Tid(8_000_000),
+                tgid: Tgid(8_000_000),
+            }],
+            &mut changes,
+        );
+        apply_process_changes(&mut t, &mut attribution, &changes);
+
+        assert!(
+            t.view()
+                .metadata(key)
+                .and_then(|m| m.comm.as_deref())
+                .is_none(),
+            "the tracker must not keep the pre-exec comm"
+        );
+        assert_eq!(
+            attribution.get(key).map(|a| a.comm.as_str()),
+            Some(""),
+            "the snapshot's image fields are invalidated"
+        );
+    }
+
+    #[test]
+    fn exec_reads_the_new_image_once() {
+        let pid = std::process::id();
+        let mut t = tracker();
+        let src = boot_source(&mut t);
+        let meta = |cursor: u64, ts: u64| EventMeta {
+            src,
+            epoch: 0,
+            timestamp: Some(ts),
+            clock: ClockDomain::BootMonotonic,
+            cursor: Some(cursor),
+        };
+        for (cursor, ts, child, parent) in [(1, 10, 1, 0), (2, 11, pid, 1)] {
+            t.apply(&LifecycleEvent::Spawn {
+                meta: meta(cursor, ts),
+                child_tid: Tid(child),
+                child_tgid: Tgid(child),
+                parent_tid: Tid(parent),
+                parent_tgid: Tgid(parent),
+                evidence: IdentityEvidence::Weak,
+            });
+        }
+        let key = t.current(Tgid(pid)).expect("process");
+        t.enrich(
+            key,
+            Some(ProcessMetadata {
+                comm: Some("old-image".into()),
+                uid: None,
+            }),
+        );
+        let mut attribution = AttributionStore::default();
+        attribution.seed(&t);
+
+        let mut changes = Vec::new();
+        let _ = t.apply_batch_into(
+            [LifecycleEvent::Exec {
+                meta: meta(3, 12),
+                tid: Tid(pid),
+                tgid: Tgid(pid),
+            }],
+            &mut changes,
+        );
+        apply_process_changes(&mut t, &mut attribution, &changes);
+
+        let stored = attribution.get(key).expect("live snapshot");
+        assert!(!stored.comm.is_empty(), "the new image's comm is read");
+        assert!(!stored.cmd.is_empty(), "the new image's cmdline is read");
+        assert_ne!(stored.comm, "old-image");
     }
 }

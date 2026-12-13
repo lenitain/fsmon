@@ -91,6 +91,26 @@ pub fn path_mask_from_options(opts: &PathOptions) -> u64 {
     }
 }
 
+/// Kernel mask for a mark: the output types plus the events fsmon needs to
+/// maintain the mark tree and root cleanup.
+///
+/// A recursive mark needs `CREATE`/`MOVED_TO` to discover new subdirectories
+/// and `DELETE_SELF`/`MOVE_SELF` to notice a root leaving the tree, even when
+/// the user asked for a narrower output filter. The kernel cannot combine
+/// `FAN_RENAME` with `MOVED_TO`, so the fused rename form suppresses the
+/// structural `MOVED_TO`; rename expansion still handles the new location.
+pub fn mark_mask_from_options(opts: &PathOptions) -> u64 {
+    let output = path_mask_from_options(opts);
+    if !opts.recursive {
+        return output | FAN_DELETE_SELF | FAN_MOVE_SELF;
+    }
+    let mut structural = FAN_CREATE | FAN_DELETE_SELF | FAN_MOVE_SELF;
+    if output & FAN_RENAME == 0 {
+        structural |= FAN_MOVED_TO;
+    }
+    output | structural
+}
+
 /// Convert a fanotify event mask to fsmon's EventType enum.
 pub fn mask_to_event_types(mask: u64) -> smallvec::SmallVec<[EventType; 8]> {
     const BITS: [(u64, EventType); 15] = [
@@ -145,7 +165,8 @@ pub struct DecodedEvent {
     pub mask: u64,
     pub pid: i32,
     /// The resolved path.  Always present: an event that could not be resolved
-    /// was dropped by the reader.
+    /// was dropped by the reader.  For a rename whose only resolved side is the
+    /// target, this is the target path until the processor expands the pair.
     pub path: PathBuf,
     /// `(old, new)` for a `FAN_RENAME`, already resolved to full paths.  Either
     /// side is `None` when its parent directory was not in the cache.
@@ -154,6 +175,34 @@ pub struct DecodedEvent {
     pub fs_error: Option<(i32, u32)>,
     /// How many info records the parser preserved that fsmon does not read.
     pub unparsed: usize,
+    /// `CLOCK_MONOTONIC` at the time the reader took the event off the
+    /// fanotify queue. fanotify has no timestamp of its own; this is the
+    /// earliest instant by which the event must have been generated.
+    /// Zero means the record was built by a test and carries no read time.
+    pub read_at_ns: u64,
+}
+
+/// Reader-side accounting for one decoded batch.
+///
+/// `decoded` counts raw events that produced at least one usable record; a
+/// fused rename counts once even when it expands to two pending events.
+/// Overflow is reported separately because the kernel does not say how many
+/// events it dropped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecodeStats {
+    pub decoded: u64,
+    pub dropped_no_path: u64,
+    pub overflow_events: u64,
+    pub rename_unresolved: u64,
+    pub rename_sides_missing: u64,
+}
+
+/// The reader's output: decoded events plus the accounting that explains what
+/// did not become one.
+#[derive(Debug, Default)]
+pub struct DecodedBatch {
+    pub events: Vec<DecodedEvent>,
+    pub stats: DecodeStats,
 }
 
 /// Read one batch, resolve it against `dir_cache`, and decode it for the
@@ -193,7 +242,7 @@ pub fn read_fid_events_cached(
     fan_fd: &OwnedFd,
     dir_cache: &DirCache,
     buf: &mut Vec<u8>,
-) -> Vec<DecodedEvent> {
+) -> DecodedBatch {
     // `Fanotify` owns the descriptor it is given, so it is handed a duplicate:
     // the caller's descriptor is the group, and the group must outlive this
     // call.
@@ -202,7 +251,7 @@ pub fn read_fid_events_cached(
             "[WARNING] cannot dup fanotify fd {} for reading",
             fan_fd.as_raw_fd()
         );
-        return Vec::new();
+        return DecodedBatch::default();
     };
     // SAFETY: `dup` is a duplicate of `fan_fd`, which the caller created as a
     // fanotify group.  See `mark_directory_at` and `FsGroup`.
@@ -211,24 +260,31 @@ pub fn read_fid_events_cached(
     let mut events = match fan.read_events(buf) {
         Ok(events) => events,
         // An empty queue on a non-blocking group is not a failure.
-        Err(err) if err.is_would_block() => return Vec::new(),
+        Err(err) if err.is_would_block() => return DecodedBatch::default(),
         Err(err) => {
             eprintln!(
                 "[WARNING] fanotify read error on fd {}: {err}",
                 fan_fd.as_raw_fd()
             );
-            return Vec::new();
+            return DecodedBatch::default();
         }
     };
 
-    decode_events(&mut events, dir_cache)
+    decode_events_with_stats(&mut events, dir_cache)
 }
 
 /// Resolve and decode a parsed batch.  Split out so a test can drive it with
 /// synthetic events instead of a real queue.
+#[cfg(test)]
 fn decode_events(events: &mut [FidEvent<'_>], dir_cache: &DirCache) -> Vec<DecodedEvent> {
+    decode_events_with_stats(events, dir_cache).events
+}
+
+fn decode_events_with_stats(events: &mut [FidEvent<'_>], dir_cache: &DirCache) -> DecodedBatch {
+    let read_at_ns = monotonic_now_ns();
+    let mut batch = DecodedBatch::default();
     if events.is_empty() {
-        return Vec::new();
+        return batch;
     }
 
     // The store is the cache, and the fallback stays off: see the doc comment
@@ -242,18 +298,53 @@ fn decode_events(events: &mut [FidEvent<'_>], dir_cache: &DirCache) -> Vec<Decod
 
     let mut decoded = Vec::with_capacity(events.len());
     for ev in events.iter() {
-        // A rename's payload names two *other* objects — the old and the new
-        // parent directory — so `resolve_events` speaks for the source side and
-        // the target is this lookup.  Both are cache lookups: the marking walk
-        // seeded every directory it walked into.
-        let rename = (ev.mask() & FAN_RENAME != 0).then(|| {
+        // An overflow event names no object: it carries no fsid, no handle and
+        // no path. It must be counted before the path requirement below.
+        if ev.is_overflow() {
+            batch.stats.overflow_events += 1;
+            continue;
+        }
+
+        let unparsed = ev.unknown_info_records().len();
+        if ev.mask() & FAN_RENAME != 0 {
+            // A rename's payload names two *other* objects — the old and the new
+            // parent directory — so `resolve_events` speaks for the source side
+            // and the target is this lookup.  Both are cache lookups: the
+            // marking walk seeded every directory it walked into.
+            let source = ev.path().map(Path::to_path_buf);
             let target = resolver.resolve_rename_target(ev).and_then(|r| r.ok());
-            (ev.path().map(Path::to_path_buf), target)
-        });
+            if source.is_none() && target.is_none() {
+                batch.stats.rename_unresolved += 1;
+                continue;
+            }
+            if source.is_none() || target.is_none() {
+                batch.stats.rename_sides_missing += 1;
+            }
+            // A target-only rename still has a usable path: the processor's
+            // expansion emits the half that resolved.
+            let path = source
+                .as_ref()
+                .or(target.as_ref())
+                .expect("at least one rename side resolved")
+                .clone();
+            decoded.push(DecodedEvent {
+                mask: ev.mask(),
+                pid: ev.pid(),
+                path,
+                rename: Some((source, target)),
+                fs_error: ev.fs_error(),
+                unparsed,
+                read_at_ns,
+            });
+            batch.stats.decoded += 1;
+            continue;
+        }
 
         // No path means the cache could not place it, which means it cannot
-        // match a watched path.  `DirCache::misses` is the record of it.
+        // match a watched path.  `DirCache::misses` is the record of the
+        // lookup; `dropped_no_path` is the record of the event.
         let Some(path) = ev.path() else {
+            batch.stats.dropped_no_path += 1;
             continue;
         };
 
@@ -261,12 +352,30 @@ fn decode_events(events: &mut [FidEvent<'_>], dir_cache: &DirCache) -> Vec<Decod
             mask: ev.mask(),
             pid: ev.pid(),
             path: path.to_path_buf(),
-            rename,
+            rename: None,
             fs_error: ev.fs_error(),
-            unparsed: ev.unknown_info_records().len(),
+            unparsed,
+            read_at_ns,
         });
+        batch.stats.decoded += 1;
     }
-    decoded
+    batch.events = decoded;
+    batch
+}
+
+/// `CLOCK_MONOTONIC` in nanoseconds, the clock `cn_proc` timestamps use.
+/// fanotify does not timestamp events, so this is the read-side bound: the
+/// event was generated before this instant.
+fn monotonic_now_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `clock_gettime` writes only the provided timespec.
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+    }
+    (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
 }
 
 // ---- Constants ----
@@ -371,28 +480,16 @@ pub(crate) fn mark_directory_at(
         .context("fanotify factory mark (fd-level) failed")
 }
 
-/// Remove the inode mark on `dir_fd` from `fan_fd`'s group.
+/// Remove the mask bits `mask` from the inode mark on `dir_fd`.
 pub(crate) fn unmark_directory_at(
     factory: &FanotifyFactory,
     fan_fd: &OwnedFd,
     dir_fd: &OwnedFd,
+    mask: u64,
 ) -> Result<()> {
     factory
-        .remove_marks(fan_fd, &[dir_fd.as_fd()])
+        .remove_marks(fan_fd, &[dir_fd.as_fd()], mask)
         .context("fanotify factory mark removal failed")
-}
-
-/// Mark a single directory. Strips FAN_FS_ERROR (only works with FS marks).
-///
-/// Kept for callers that only have a path; opens the directory safely first.
-pub(crate) fn mark_directory(
-    factory: &FanotifyFactory,
-    fan_fd: &OwnedFd,
-    mask: u64,
-    path: &Path,
-) -> Result<()> {
-    let dir_fd = open_dir_safe(path)?;
-    mark_directory_at(factory, fan_fd, &dir_fd, mask)
 }
 
 /// Recursively traverse and mark all subdirectories using iterative BFS (F-021).
@@ -515,7 +612,7 @@ mod tests {
     use fanotify_fid::consts::{
         FAN_ACCESS, FAN_ATTRIB, FAN_CLOSE_NOWRITE, FAN_CLOSE_WRITE, FAN_CREATE, FAN_DELETE,
         FAN_DELETE_SELF, FAN_EVENT_ON_CHILD, FAN_FS_ERROR, FAN_MODIFY, FAN_MOVE_SELF,
-        FAN_MOVED_FROM, FAN_MOVED_TO, FAN_ONDIR, FAN_OPEN, FAN_OPEN_EXEC,
+        FAN_MOVED_FROM, FAN_MOVED_TO, FAN_ONDIR, FAN_OPEN, FAN_OPEN_EXEC, FAN_Q_OVERFLOW,
     };
 
     // ---- decode_events: handles in, records out ----
@@ -643,6 +740,87 @@ mod tests {
             decoded[0].rename,
             Some((Some(dir.path().join("gone.txt")), None)),
             "the known half survives, the unknown one is a None"
+        );
+    }
+
+    /// A target-only rename still has a usable half. The reader must not drop
+    /// the fused event just because the source parent is unknown.
+    #[test]
+    fn decode_keeps_a_target_only_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let new_dir = dir.path().join("new");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let fsid = EventFsid::of_marked_path(&new_dir).unwrap();
+        let new_handle =
+            fanotify_fid::handle::handle_from_fd(std::fs::File::open(&new_dir).unwrap()).unwrap();
+
+        let cache = DirCache::new(1024, std::time::Duration::from_secs(60));
+        cache.insert((fsid, new_handle.clone()), new_dir.clone());
+
+        let mut rename = FidEvent::new();
+        rename.set_mask(FAN_RENAME).set_pid(1).set_fsid(fsid);
+        rename.set_rename_source(RenameSide {
+            handle: vec![0xbe, 0xef].into(),
+            name: b"gone.txt".to_vec().into(),
+        });
+        rename.set_rename_target(RenameSide {
+            handle: new_handle.into(),
+            name: b"landed.txt".to_vec().into(),
+        });
+
+        let mut events = vec![rename];
+        let batch = decode_events_with_stats(&mut events, &cache);
+
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.events[0].path, new_dir.join("landed.txt"));
+        assert_eq!(
+            batch.events[0].rename,
+            Some((None, Some(new_dir.join("landed.txt"))))
+        );
+        assert_eq!(batch.stats.rename_sides_missing, 1);
+        assert_eq!(batch.stats.rename_unresolved, 0);
+        assert_eq!(batch.stats.decoded, 1);
+    }
+
+    #[test]
+    fn decode_counts_a_rename_with_no_placeable_half() {
+        let dir = tempfile::tempdir().unwrap();
+        let fsid = EventFsid::of_marked_path(dir.path()).unwrap();
+        let cache = DirCache::new(1024, std::time::Duration::from_secs(60));
+
+        let mut rename = FidEvent::new();
+        rename.set_mask(FAN_RENAME).set_pid(1).set_fsid(fsid);
+        rename.set_rename_source(RenameSide {
+            handle: vec![0xaa].into(),
+            name: b"old.txt".to_vec().into(),
+        });
+        rename.set_rename_target(RenameSide {
+            handle: vec![0xbb].into(),
+            name: b"new.txt".to_vec().into(),
+        });
+
+        let mut events = vec![rename];
+        let batch = decode_events_with_stats(&mut events, &cache);
+
+        assert!(batch.events.is_empty());
+        assert_eq!(batch.stats.rename_unresolved, 1);
+        assert_eq!(batch.stats.decoded, 0);
+    }
+
+    #[test]
+    fn decode_counts_overflow_before_the_path_requirement() {
+        let cache = DirCache::new(1024, std::time::Duration::from_secs(60));
+        let mut overflow = FidEvent::new();
+        overflow.set_mask(FAN_Q_OVERFLOW).set_pid(0);
+        let mut events = vec![overflow];
+
+        let batch = decode_events_with_stats(&mut events, &cache);
+
+        assert!(batch.events.is_empty());
+        assert_eq!(batch.stats.overflow_events, 1);
+        assert_eq!(
+            batch.stats.dropped_no_path, 0,
+            "overflow is its own loss signal, not a path miss"
         );
     }
 
@@ -820,6 +998,49 @@ mod tests {
         let mask = path_mask_from_options(&opts);
         // Empty list should fall back to default mask
         assert_eq!(mask, DEFAULT_EVENT_MASK);
+    }
+
+    #[test]
+    fn mark_mask_adds_structural_events_for_recursive_marks() {
+        let mut opts = make_test_opts(Some(vec![EventType::Modify]));
+        opts.recursive = true;
+        let mask = mark_mask_from_options(&opts);
+
+        assert!(mask & FAN_MODIFY != 0);
+        assert!(mask & FAN_CREATE != 0, "new subdirectories need CREATE");
+        assert!(
+            mask & FAN_MOVED_TO != 0,
+            "moved-in directories need MOVED_TO"
+        );
+        assert!(mask & FAN_DELETE_SELF != 0);
+        assert!(mask & FAN_MOVE_SELF != 0);
+        assert!(mask & FAN_ACCESS == 0, "noise stays filtered");
+    }
+
+    #[test]
+    fn mark_mask_keeps_non_recursive_marks_leaf_only() {
+        let opts = make_test_opts(Some(vec![EventType::Modify]));
+        let mask = mark_mask_from_options(&opts);
+
+        assert!(mask & FAN_MODIFY != 0);
+        assert!(mask & FAN_DELETE_SELF != 0);
+        assert!(mask & FAN_MOVE_SELF != 0);
+        assert!(mask & FAN_CREATE == 0);
+        assert!(mask & FAN_MOVED_TO == 0);
+    }
+
+    #[test]
+    fn mark_mask_does_not_combine_rename_with_moved_to() {
+        let mut opts = make_test_opts(Some(vec![EventType::Rename]));
+        opts.recursive = true;
+        let mask = mark_mask_from_options(&opts);
+
+        assert!(mask & FAN_RENAME != 0);
+        assert!(
+            mask & FAN_MOVED_TO == 0,
+            "FAN_RENAME and FAN_MOVED_TO are mutually exclusive"
+        );
+        assert!(mask & FAN_CREATE != 0);
     }
 
     // ---- DEFAULT_EVENT_MASK ----

@@ -27,6 +27,9 @@ pub(crate) struct PendingEvent {
     /// `current(tgid)` means the process exited or the pid was reused, so the
     /// batch-time chain must be kept.
     pub chain_key: Option<proc_tree::ProcessKey>,
+    /// `CLOCK_MONOTONIC` when the reader took the event off the queue.
+    /// Zero for synthetic events in tests.
+    pub read_at_ns: u64,
 }
 
 /// Split each `FAN_RENAME` into the two moves it describes.
@@ -68,6 +71,7 @@ fn expand_renames(events: DecodedEventBatch) -> (Vec<DecodedEvent>, usize) {
                 rename: None,
                 fs_error: None,
                 unparsed: 0,
+                read_at_ns: ev.read_at_ns,
             });
             sides += 1;
         }
@@ -207,9 +211,9 @@ impl Monitor {
                     event_pid
                 );
             }
-            for (_monitored_path, opts) in &matching_entries {
+            for (monitored_path, opts) in &matching_entries {
                 // Check process tree filter
-                if !self.matches_process_tree(opts.cmd.as_deref(), event_pid) {
+                if !self.matches_process_tree(opts.cmd.as_deref(), event_pid, raw.read_at_ns) {
                     continue;
                 }
 
@@ -226,8 +230,21 @@ impl Monitor {
                 let (batch_chain, chain_key) = if chain_enabled {
                     match self.proc.tracker.as_ref() {
                         Some(tracker) => {
-                            let key = tracker.view().current(proc_tree::Tgid(event_pid));
-                            let chain = crate::common::utils::build_chain(tracker, event_pid);
+                            let view = tracker.view();
+                            let key = match crate::common::utils::generation_for_event(
+                                &view,
+                                event_pid,
+                                raw.read_at_ns,
+                            ) {
+                                crate::common::utils::EventGeneration::Known(key) => Some(key),
+                                _ => None,
+                            };
+                            let chain = crate::common::utils::build_chain(
+                                tracker,
+                                &self.proc.attribution,
+                                event_pid,
+                                raw.read_at_ns,
+                            );
                             (chain, key)
                         }
                         None => (Vec::new(), None),
@@ -240,8 +257,8 @@ impl Monitor {
                     let mut event = self.build_file_event_for_opts(raw, *event_type, &cmd_name);
                     event.chain = batch_chain.clone();
 
-                    if !self.is_path_in_scope_for_opts(&event.path, opts) {
-                        debug_log!(self.debug, "  -> out of scope for this opts");
+                    if !self.is_path_in_scope_for_entry(&event.path, monitored_path, opts) {
+                        debug_log!(self.debug, "  -> out of scope for this entry");
                         continue;
                     }
 
@@ -253,6 +270,7 @@ impl Monitor {
                             pid: event_pid,
                             chain_enabled,
                             chain_key,
+                            read_at_ns: raw.read_at_ns,
                         });
                     }
                 }
@@ -299,13 +317,16 @@ impl Monitor {
 
     /// Check if an event's PID matches the process tree filter for a cmd group.
     /// Returns true if no filter is set or if the PID is a descendant of the target cmd.
-    fn matches_process_tree(&self, cmd: Option<&str>, event_pid: u32) -> bool {
+    fn matches_process_tree(&self, cmd: Option<&str>, event_pid: u32, read_at_ns: u64) -> bool {
         match cmd {
             Some(cmd_name) => {
                 let matched = self.proc.tracker.as_ref().is_some_and(|t| {
                     let view = t.view();
-                    let Some(child) = view.current(proc_tree::Tgid(event_pid)) else {
-                        return false;
+                    let child = match crate::common::utils::generation_for_event(
+                        &view, event_pid, read_at_ns,
+                    ) {
+                        crate::common::utils::EventGeneration::Known(key) => key,
+                        _ => return false,
                     };
                     // comm match + descendant check (RUN-23): comm comes from
                     // cn_proc Comm events / bootstrap enrichment; processes
@@ -388,17 +409,29 @@ impl Monitor {
             let Some(tracker) = self.proc.tracker.as_ref() else {
                 continue;
             };
+            let view = tracker.view();
 
-            // Rebuild only while the process is still the same generation.
+            // Rebuild only while the process is still the same generation and
+            // that generation existed when the event was read.
             // - key matches: the second drain may have added a late fork.
-            // - key is None and current exists: the fork arrived late.
+            // - key is None and current exists: the fork arrived late, unless
+            //   the current generation was born after the read (a reused pid).
             // - current is None or a different key: the process exited or the
             //   pid was reused; keep the batch-time chain.
             if pe.chain_enabled
-                && let Some(current) = tracker.view().current(proc_tree::Tgid(pe.pid))
+                && let Some(current) = view.current(proc_tree::Tgid(pe.pid))
+                && (pe.read_at_ns == 0
+                    || view
+                        .get(current)
+                        .is_some_and(|node| node.born_ts() <= pe.read_at_ns))
                 && (pe.chain_key.is_none() || pe.chain_key == Some(current))
             {
-                pe.event.chain = crate::common::utils::build_chain(tracker, pe.pid);
+                pe.event.chain = crate::common::utils::build_chain(
+                    tracker,
+                    &self.proc.attribution,
+                    pe.pid,
+                    pe.read_at_ns,
+                );
             }
 
             let ev = &mut pe.event;
@@ -408,13 +441,30 @@ impl Monitor {
                 || ev.ppid == 0
                 || ev.tgid == 0
             {
-                // Generation-safe topology from the event-driven tracker
-                // (after the second drain). comm comes from cn_proc Comm
-                // events; cmd needs /proc (may be gone for short-lived
-                // processes); ppid/tgid are topology.
-                let view = tracker.view();
-                if let Some(key) = view.current(proc_tree::Tgid(pe.pid)) {
-                    let node = view.get(key);
+                // Generation-safe topology from the event-driven tracker.
+                // A generation that retired between the batch and this drain
+                // still has an attribution snapshot; use it instead of
+                // leaving fields empty just because `current` is gone.
+                let key = match crate::common::utils::generation_for_event(
+                    &view,
+                    pe.pid,
+                    pe.read_at_ns,
+                ) {
+                    crate::common::utils::EventGeneration::Known(key) => Some(key),
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    if let Some(stored) = self.proc.attribution.get(key) {
+                        if ev.comm.is_empty() {
+                            ev.comm = stored.comm.clone();
+                        }
+                        if ev.cmd.is_empty() {
+                            ev.cmd = stored.cmd.clone();
+                        }
+                        if ev.user.is_empty() {
+                            ev.user = stored.user.clone();
+                        }
+                    }
                     if ev.comm.is_empty()
                         && let Some(comm) = view.metadata(key).and_then(|m| m.comm.clone())
                     {
@@ -425,7 +475,8 @@ impl Monitor {
                             .unwrap_or_default();
                     }
                     if ev.ppid == 0 {
-                        ev.ppid = node
+                        ev.ppid = view
+                            .get(key)
                             .and_then(|n| n.current_parent())
                             .map(|p| p.tgid.0)
                             .unwrap_or(0);
@@ -448,7 +499,20 @@ impl Monitor {
     ) -> FileEvent {
         let pid = raw.pid.unsigned_abs();
         let event_path: &Path = &raw.path;
-        let info = get_proc_info(self.proc.tracker.as_ref(), pid, event_path);
+        let info = get_proc_info(
+            self.proc.tracker.as_ref(),
+            &self.proc.attribution,
+            pid,
+            event_path,
+            raw.read_at_ns,
+        );
+        if let Some(tracker) = self.proc.tracker.as_ref()
+            && let Some(key) = tracker.view().current(proc_tree::Tgid(pid))
+        {
+            self.proc
+                .attribution
+                .observe_proc(key, &info.comm, &info.cmd, &info.user);
+        }
 
         let file_size = match event_type {
             EventType::Create | EventType::Modify | EventType::CloseWrite => {

@@ -216,6 +216,7 @@ dependencies = [
  "path-clean",
  "proc-connector",
  "proc-tree",
+ "rustc-hash",
  "serde",
  "serde_json",
  "sizefilter",
@@ -503,7 +504,7 @@ dependencies = [
 
 [[package]]
 name = "proc-tree"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "foldhash",
 ]
@@ -537,6 +538,12 @@ name = "roff"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "323c417e1d9665a65b263ec744ba09030cfb277e9daa0b018a4ab62e57bc8189"
+
+[[package]]
+name = "rustc-hash"
+version = "2.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
 
 [[package]]
 name = "rustix"

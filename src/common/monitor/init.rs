@@ -100,6 +100,7 @@ impl Monitor {
             stop: proc_tree::StopPolicy::Continue,
         };
         let (tracker, src) = proc_cache::init_tracker(config, std::path::Path::new("/proc"));
+        self.proc.attribution.seed(&tracker);
         self.proc.tracker = Some(tracker);
         self.proc.source = Some(src);
         proc_conn
@@ -107,14 +108,6 @@ impl Monitor {
 
     /// Initialize fanotify: compute masks, set up fs_groups, pending paths, inotify.
     pub(crate) fn init_fanotify(&mut self) -> Result<usize> {
-        // Compute combined event mask from ALL cmd groups (OR over all entries)
-        let combined_mask = self
-            .monitored_entries
-            .iter()
-            .map(|(_, opts)| crate::common::fid_parser::path_mask_from_options(opts))
-            .fold(0, |a, b| a | b);
-        debug_log!(self.debug, "combined fanotify mask: {:#x}", combined_mask);
-
         // Collect canonical paths — non-existent paths go to pending_paths
         let mut keep_paths: Vec<PathBuf> = Vec::new();
         for path in std::mem::take(&mut self.paths) {
@@ -170,7 +163,20 @@ impl Monitor {
         let mut fs_group_devs: std::collections::HashMap<u64, FsGroupKey> =
             std::collections::HashMap::new();
         for (i, canonical) in self.canonical_paths.iter().enumerate() {
-            let path_mask = combined_mask;
+            let path_mask = self.mark_mask_for_path(&self.paths[i]);
+            if path_mask == 0 {
+                eprintln!(
+                    "[WARNING] No PathOptions for {}; skipping its mark",
+                    canonical.display()
+                );
+                continue;
+            }
+            debug_log!(
+                self.debug,
+                "fanotify mask for {}: {:#x}",
+                canonical.display(),
+                path_mask
+            );
 
             // Determine filesystem via st_dev
             let dev_id = std::fs::metadata(canonical)

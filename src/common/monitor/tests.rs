@@ -5,7 +5,8 @@ use crate::common::monitored::PathEntry;
 use crate::common::utils::{SizeFilter, SizeOp};
 use crate::common::{EventType, FileEvent};
 use fanotify_fid::consts::{
-    FAN_CREATE, FAN_DELETE, FAN_EVENT_ON_CHILD, FAN_MARK_ADD, FAN_MODIFY, FAN_ONDIR, FAN_RENAME,
+    FAN_ACCESS, FAN_CREATE, FAN_DELETE, FAN_EVENT_ON_CHILD, FAN_MARK_ADD, FAN_MODIFY, FAN_ONDIR,
+    FAN_RENAME,
 };
 use fanotify_fid::prelude::*;
 use jiff::Timestamp;
@@ -132,6 +133,149 @@ fn make_monitor(
         ..MonitorConfig::default_for_test()
     })
     .unwrap()
+}
+
+#[test]
+fn mark_masks_are_computed_per_path() {
+    let narrow = PathOptions {
+        event_types: Some(vec![EventType::CloseWrite]),
+        recursive: true,
+        ..PathOptions::default()
+    };
+    let wide = PathOptions {
+        event_types: Some(vec![EventType::Access]),
+        recursive: true,
+        ..PathOptions::default()
+    };
+    let monitor = Monitor::new(MonitorConfig {
+        paths_and_options: vec![
+            (PathBuf::from("/tmp/narrow"), narrow),
+            (PathBuf::from("/tmp/wide"), wide),
+        ],
+        ..MonitorConfig::default_for_test()
+    })
+    .unwrap();
+
+    let narrow_mask = monitor.mark_mask_for_path(Path::new("/tmp/narrow"));
+    let wide_mask = monitor.mark_mask_for_path(Path::new("/tmp/wide"));
+
+    assert!(
+        narrow_mask & FAN_ACCESS == 0,
+        "a narrow path must not inherit another path's ACCESS bit"
+    );
+    assert!(wide_mask & FAN_ACCESS != 0);
+    assert_ne!(narrow_mask, wide_mask);
+}
+
+#[test]
+fn mask_for_a_nested_inode_unions_every_owner() {
+    use crate::common::fid_parser::{FsGroup, mark_mask_from_options};
+    use std::os::fd::OwnedFd;
+
+    let mut monitor = Monitor::new(MonitorConfig {
+        ..MonitorConfig::default_for_test()
+    })
+    .unwrap();
+    let root = PathBuf::from("/watched");
+    let child = root.join("child");
+    let root_opts = PathOptions {
+        recursive: true,
+        ..PathOptions::default()
+    };
+    let child_opts = PathOptions {
+        event_types: Some(vec![EventType::Access]),
+        recursive: false,
+        ..PathOptions::default()
+    };
+    monitor.paths = vec![root.clone(), child.clone()];
+    monitor.canonical_paths = monitor.paths.clone();
+    monitor.monitored_entries = vec![
+        (root.clone(), root_opts.clone()),
+        (child.clone(), child_opts.clone()),
+    ];
+    let dev_null: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+    let key = monitor.fanotify.groups.insert(FsGroup {
+        dev_id: 1,
+        fan_fd: dev_null,
+        ref_count: 2,
+    });
+    monitor.fanotify.path_to_group.insert(root.clone(), key);
+    monitor.fanotify.path_to_group.insert(child.clone(), key);
+
+    let both = monitor.mask_for_inode(&monitor.monitored_entries, &child, key);
+    assert_eq!(
+        both,
+        mark_mask_from_options(&root_opts) | mark_mask_from_options(&child_opts),
+        "the nested inode carries the ancestor's walk and the explicit entry"
+    );
+
+    let ancestor_only = monitor.mask_for_inode(&[(root.clone(), root_opts.clone())], &child, key);
+    assert_eq!(ancestor_only, mark_mask_from_options(&root_opts));
+    assert_ne!(
+        both, ancestor_only,
+        "the explicit entry contributes its own bits"
+    );
+}
+
+#[test]
+fn remove_global_matches_the_internal_none_group() {
+    use crate::common::fid_parser::FsGroup;
+    use std::os::fd::OwnedFd;
+
+    let mut monitor = Monitor::new(MonitorConfig {
+        ..MonitorConfig::default_for_test()
+    })
+    .unwrap();
+    let path = PathBuf::from("/watched-not-existing");
+    monitor.paths = vec![path.clone()];
+    monitor.canonical_paths = monitor.paths.clone();
+    // A global entry has `cmd: None`; the CLI spells it `_global`.
+    monitor.monitored_entries = vec![(path.clone(), PathOptions::default())];
+    let dev_null: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+    let key = monitor.fanotify.groups.insert(FsGroup {
+        dev_id: 1,
+        fan_fd: dev_null,
+        ref_count: 1,
+    });
+    monitor.fanotify.path_to_group.insert(path.clone(), key);
+
+    monitor
+        .remove_path(&path, Some(crate::common::monitored::CMD_GLOBAL))
+        .expect("remove the global entry");
+
+    assert!(monitor.monitored_entries.is_empty());
+    assert!(monitor.paths.is_empty());
+}
+
+#[test]
+fn entry_scope_enforces_max_depth_relative_to_its_root() {
+    let opts = PathOptions {
+        recursive: true,
+        max_depth: Some(1),
+        ..PathOptions::default()
+    };
+    let monitor = Monitor::new(MonitorConfig {
+        paths_and_options: vec![(PathBuf::from("/tmp/root"), opts)],
+        ..MonitorConfig::default_for_test()
+    })
+    .unwrap();
+    let opts = monitor.first_opt_for_path(Path::new("/tmp/root")).unwrap();
+
+    assert!(monitor.is_path_in_scope_for_entry(
+        Path::new("/tmp/root"),
+        Path::new("/tmp/root"),
+        opts
+    ));
+    assert!(monitor.is_path_in_scope_for_entry(
+        Path::new("/tmp/root/a"),
+        Path::new("/tmp/root"),
+        opts
+    ));
+    assert!(!monitor.is_path_in_scope_for_entry(
+        Path::new("/tmp/root/a/b"),
+        Path::new("/tmp/root"),
+        opts
+    ));
 }
 
 #[test]
@@ -344,6 +488,7 @@ fn test_delete_self_canonical_root_is_recorded() {
         rename: None,
         fs_error: None,
         unparsed: 0,
+        read_at_ns: 0,
     };
 
     let pending = m.process_event_batch(vec![event]);
@@ -894,6 +1039,7 @@ fn chain_is_rebuilt_after_a_late_fork() {
         pid: 100,
         chain_enabled: true,
         chain_key,
+        read_at_ns: 0,
     }];
     monitor.patch_pending_events(&mut pending);
 
@@ -947,7 +1093,12 @@ fn chain_survives_an_exit_between_the_drains() {
     }
 
     // The batch-time chain is captured before the exit is drained.
-    let batch_chain = crate::common::utils::build_chain(&tracker, 100);
+    let batch_chain = crate::common::utils::build_chain(
+        &tracker,
+        &crate::common::attribution::AttributionStore::default(),
+        100,
+        0,
+    );
     let chain_key = tracker.current(Tgid(100));
     assert_eq!(batch_chain.len(), 2);
 
@@ -967,6 +1118,7 @@ fn chain_survives_an_exit_between_the_drains() {
         pid: 100,
         chain_enabled: true,
         chain_key,
+        read_at_ns: 0,
     }];
     monitor.patch_pending_events(&mut pending);
 
@@ -981,6 +1133,129 @@ fn chain_survives_an_exit_between_the_drains() {
         vec!["short-lived", "init"],
         "an exited process keeps the chain built at batch time"
     );
+}
+
+#[test]
+fn chain_keeps_a_retired_ancestor_from_the_attribution_store() {
+    use proc_tree::{
+        ClockDomain, DomainId, EventMeta, ExitScope, HistoryPolicy, IdentityEvidence,
+        LifecycleEvent, ProcessMetadata, ProcessTracker, StopPolicy, Tgid, Tid, TrackerConfig,
+    };
+
+    let mut tracker = ProcessTracker::new(TrackerConfig {
+        domain: DomainId(1),
+        history: HistoryPolicy::Count(64),
+        stop: StopPolicy::Continue,
+    });
+    let src = tracker.register_source(crate::common::proc_cache::source_capabilities());
+    let meta = |cursor: u64, ts: u64| EventMeta {
+        src,
+        epoch: 0,
+        timestamp: Some(ts),
+        clock: ClockDomain::BootMonotonic,
+        cursor: Some(cursor),
+    };
+    for (cursor, ts, child, parent) in [(1, 10, 1, 0), (2, 11, 100, 1), (3, 12, 200, 100)] {
+        tracker.apply(&LifecycleEvent::Spawn {
+            meta: meta(cursor, ts),
+            child_tid: Tid(child),
+            child_tgid: Tgid(child),
+            parent_tid: Tid(parent),
+            parent_tgid: Tgid(parent),
+            evidence: IdentityEvidence::Weak,
+        });
+    }
+    for (tgid, comm) in [(1, "init"), (100, "parent"), (200, "child")] {
+        let key = tracker.current(Tgid(tgid)).expect("spawned process");
+        tracker.enrich(
+            key,
+            Some(ProcessMetadata {
+                comm: Some(comm.into()),
+                uid: Some(0),
+            }),
+        );
+    }
+
+    let mut attribution = crate::common::attribution::AttributionStore::default();
+    attribution.seed(&tracker);
+    let parent_key = tracker.current(Tgid(100)).expect("parent");
+    tracker.apply(&LifecycleEvent::Exit {
+        meta: meta(4, 13),
+        tid: Tid(100),
+        tgid: Tgid(100),
+        scope: ExitScope::Process,
+    });
+    attribution.retire(parent_key);
+
+    let chain = crate::common::utils::build_chain(&tracker, &attribution, 200, 0);
+    let pids: Vec<u32> = chain.iter().map(|link| link.pid).collect();
+    let comms: Vec<&str> = chain.iter().map(|link| link.comm.as_str()).collect();
+    assert_eq!(pids, vec![200, 100, 1]);
+    assert_eq!(comms, vec!["child", "parent", "init"]);
+}
+
+#[test]
+fn event_fields_use_the_retired_snapshot() {
+    use proc_tree::{
+        ClockDomain, DomainId, EventMeta, ExitScope, HistoryPolicy, IdentityEvidence,
+        LifecycleEvent, ProcessMetadata, ProcessTracker, StopPolicy, Tgid, Tid, TrackerConfig,
+    };
+
+    const GONE: u32 = 8_000_000;
+
+    let mut tracker = ProcessTracker::new(TrackerConfig {
+        domain: DomainId(1),
+        history: HistoryPolicy::Count(64),
+        stop: StopPolicy::Continue,
+    });
+    let src = tracker.register_source(crate::common::proc_cache::source_capabilities());
+    let meta = |cursor: u64, ts: u64| EventMeta {
+        src,
+        epoch: 0,
+        timestamp: Some(ts),
+        clock: ClockDomain::BootMonotonic,
+        cursor: Some(cursor),
+    };
+    for (cursor, ts, child, parent) in [(1, 10, 1, 0), (2, 11, GONE, 1)] {
+        tracker.apply(&LifecycleEvent::Spawn {
+            meta: meta(cursor, ts),
+            child_tid: Tid(child),
+            child_tgid: Tgid(child),
+            parent_tid: Tid(parent),
+            parent_tgid: Tgid(parent),
+            evidence: IdentityEvidence::Weak,
+        });
+    }
+    let key = tracker.current(Tgid(GONE)).expect("spawned process");
+    tracker.enrich(
+        key,
+        Some(ProcessMetadata {
+            comm: Some("short-lived".into()),
+            uid: Some(0),
+        }),
+    );
+
+    let mut attribution = crate::common::attribution::AttributionStore::default();
+    attribution.seed(&tracker);
+    attribution.observe_proc(key, "short-lived", "short-lived --flag", "alice");
+    tracker.apply(&LifecycleEvent::Exit {
+        meta: meta(3, 12),
+        tid: Tid(GONE),
+        tgid: Tgid(GONE),
+        scope: ExitScope::Process,
+    });
+    attribution.retire(key);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("seen");
+    std::fs::write(&file, b"x").expect("write file");
+    let info = crate::common::utils::get_proc_info(Some(&tracker), &attribution, GONE, &file, 0);
+
+    assert_eq!(info.comm, "short-lived");
+    assert_eq!(info.cmd, "short-lived --flag");
+    assert_eq!(info.user, "root", "the snapshot's user survives retirement");
+    assert_eq!(info.tgid, GONE);
+    assert_eq!(info.ppid, 1, "the retired generation keeps its parent edge");
 }
 
 #[test]
@@ -1041,6 +1316,7 @@ fn chain_uses_the_current_generation_after_pid_reuse() {
         pid: 100,
         chain_enabled: true,
         chain_key: None,
+        read_at_ns: 0,
     }];
     monitor.patch_pending_events(&mut pending);
 
@@ -1101,7 +1377,12 @@ fn chain_keeps_the_old_generation_when_pid_reuse_precedes_patch() {
     spawn(&mut tracker, 2, 2, 0, "init-b");
     spawn(&mut tracker, 3, 100, 1, "old-child");
     let old_key = tracker.current(Tgid(100));
-    let old_chain = crate::common::utils::build_chain(&tracker, 100);
+    let old_chain = crate::common::utils::build_chain(
+        &tracker,
+        &crate::common::attribution::AttributionStore::default(),
+        100,
+        0,
+    );
     tracker.apply(&LifecycleEvent::Exit {
         meta: meta(4),
         tid: Tid(100),
@@ -1119,6 +1400,7 @@ fn chain_keeps_the_old_generation_when_pid_reuse_precedes_patch() {
         pid: 100,
         chain_enabled: true,
         chain_key: old_key,
+        read_at_ns: 0,
     }];
     monitor.patch_pending_events(&mut pending);
 
@@ -1132,6 +1414,67 @@ fn chain_keeps_the_old_generation_when_pid_reuse_precedes_patch() {
         comms,
         vec!["old-child", "init-a"],
         "a reused pid must not overwrite the old generation's chain"
+    );
+}
+
+#[test]
+fn a_generation_born_after_the_read_is_not_used() {
+    use proc_tree::{
+        ClockDomain, DomainId, EventMeta, ExitScope, HistoryPolicy, IdentityEvidence,
+        LifecycleEvent, ProcessTracker, StopPolicy, Tgid, Tid, TrackerConfig,
+    };
+
+    let mut tracker = ProcessTracker::new(TrackerConfig {
+        domain: DomainId(1),
+        history: HistoryPolicy::Count(64),
+        stop: StopPolicy::Continue,
+    });
+    let src = tracker.register_source(crate::common::proc_cache::source_capabilities());
+    let meta = |cursor: u64, ts: u64| EventMeta {
+        src,
+        epoch: 0,
+        timestamp: Some(ts),
+        clock: ClockDomain::BootMonotonic,
+        cursor: Some(cursor),
+    };
+    let spawn = |tracker: &mut ProcessTracker, cursor: u64, ts: u64, child: u32, parent: u32| {
+        tracker.apply(&LifecycleEvent::Spawn {
+            meta: meta(cursor, ts),
+            child_tid: Tid(child),
+            child_tgid: Tgid(child),
+            parent_tid: Tid(parent),
+            parent_tgid: Tgid(parent),
+            evidence: IdentityEvidence::Weak,
+        });
+    };
+
+    spawn(&mut tracker, 1, 10, 1, 0);
+    spawn(&mut tracker, 2, 11, 100, 1);
+    let old_key = tracker.current(Tgid(100)).expect("old generation");
+    tracker.apply(&LifecycleEvent::Exit {
+        meta: meta(3, 12),
+        tid: Tid(100),
+        tgid: Tgid(100),
+        scope: ExitScope::Process,
+    });
+    spawn(&mut tracker, 4, 20, 100, 1);
+    let new_key = tracker.current(Tgid(100)).expect("new generation");
+    assert_ne!(old_key, new_key);
+
+    let view = tracker.view();
+    assert_eq!(
+        crate::common::utils::generation_for_event(&view, 100, 15),
+        crate::common::utils::EventGeneration::Rejected,
+        "a generation born after the read cannot be the producer"
+    );
+    assert_eq!(
+        crate::common::utils::generation_for_event(&view, 100, 25),
+        crate::common::utils::EventGeneration::Known(new_key)
+    );
+    assert_eq!(
+        crate::common::utils::generation_for_event(&view, 100, 0),
+        crate::common::utils::EventGeneration::Known(new_key),
+        "a record without a read time keeps the current generation"
     );
 }
 
@@ -1210,6 +1553,7 @@ fn test_rename_expands_into_moved_from_and_moved_to() {
         rename: Some((Some(dir_a.join("old.txt")), Some(dir_b.join("new.txt")))),
         fs_error: None,
         unparsed: 0,
+        read_at_ns: 0,
     };
 
     let pending = m.process_event_batch(vec![event]);
@@ -1257,6 +1601,7 @@ fn test_rename_with_neither_side_resolved_is_counted() {
         rename: Some((None, None)),
         fs_error: None,
         unparsed: 0,
+        read_at_ns: 0,
     };
 
     let pending = m.process_event_batch(vec![event]);
@@ -1284,6 +1629,7 @@ fn test_fs_error_reports_code_and_count() {
         rename: None,
         fs_error: Some((-5, 3)),
         unparsed: 0,
+        read_at_ns: 0,
     };
 
     let pending = m.process_event_batch(vec![event]);
@@ -1305,6 +1651,7 @@ fn test_fs_error_field_absent_for_other_types() {
         rename: None,
         fs_error: None,
         unparsed: 0,
+        read_at_ns: 0,
     };
     let pending = m.process_event_batch(vec![event]);
     assert!(!pending.is_empty(), "CREATE should still be recorded");
@@ -1325,6 +1672,7 @@ fn test_unparsed_info_records_are_counted() {
         rename: None,
         fs_error: None,
         unparsed: 2,
+        read_at_ns: 0,
     };
 
     let _ = m.process_event_batch(vec![event]);
@@ -1361,6 +1709,7 @@ fn test_rename_of_canonical_root_triggers_cleanup() {
         rename: Some((Some(sub.clone()), Some(away.join("watched")))),
         fs_error: None,
         unparsed: 0,
+        read_at_ns: 0,
     };
 
     let pending = m.process_event_batch(vec![event]);

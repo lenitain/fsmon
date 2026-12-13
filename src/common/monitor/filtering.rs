@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use crate::common::FileEvent;
+use crate::common::fid_parser::mark_mask_from_options;
 use crate::common::filters::{self, PathOptions};
 
 use super::Monitor;
@@ -23,6 +24,16 @@ impl Monitor {
             .map(|(_, o)| o)
     }
 
+    /// The kernel mark mask for one configured path: the union of every cmd
+    /// group's output mask plus the structural events needed to maintain it.
+    pub(crate) fn mark_mask_for_path(&self, path: &Path) -> u64 {
+        self.monitored_entries
+            .iter()
+            .filter(|(p, _)| p == path)
+            .map(|(_, opts)| mark_mask_from_options(opts))
+            .fold(0, |a, b| a | b)
+    }
+
     #[cfg(test)]
     pub(crate) fn should_output(&self, event: &FileEvent) -> bool {
         let opts = self.get_matching_path_options(&event.path);
@@ -39,18 +50,29 @@ impl Monitor {
         filters::is_path_in_scope(&self.paths, &self.monitored_entries, path)
     }
 
-    /// Check if event path is within scope of a specific PathOptions.
-    /// Uses `monitored_entries` directly (not `path_options`).
-    pub(crate) fn is_path_in_scope_for_opts(&self, event_path: &Path, opts: &PathOptions) -> bool {
-        self.monitored_entries.iter().any(|(mp, stored_opts)| {
-            if stored_opts.cmd != opts.cmd || stored_opts.recursive != opts.recursive {
-                return false;
-            }
-            if opts.recursive {
-                event_path.starts_with(mp)
-            } else {
-                event_path == mp.as_path() || event_path.parent() == Some(mp.as_path())
-            }
-        })
+    /// Check if an event path is within the scope of one matched entry.
+    ///
+    /// The matched root matters: `max_depth` is relative to it, and a second
+    /// path with the same cmd/recursive flags must not widen this entry's
+    /// scope. `matching_opts_for_event` already selected the entry by path;
+    /// this is the depth and non-recursive shape check.
+    pub(crate) fn is_path_in_scope_for_entry(
+        &self,
+        event_path: &Path,
+        root: &Path,
+        opts: &PathOptions,
+    ) -> bool {
+        if !opts.recursive {
+            return event_path == root || event_path.parent() == Some(root);
+        }
+        let Ok(relative) = event_path.strip_prefix(root) else {
+            return false;
+        };
+        if let Some(max_depth) = opts.max_depth
+            && relative.components().count() as u32 > max_depth
+        {
+            return false;
+        }
+        true
     }
 }

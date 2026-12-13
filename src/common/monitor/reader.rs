@@ -68,6 +68,7 @@ impl Monitor {
         let death_tx = self.reader_death_tx.clone();
         let buf_size = self.buffer_size;
         let debug = self.debug;
+        let metrics = self.metrics.clone();
         let group = &self.fanotify.groups[group_key];
 
         // Duplicate the fd so the reader task owns an independent copy
@@ -127,7 +128,19 @@ impl Monitor {
                         break;
                     }
                 };
-                let events = read_fid_events_cached(afd.get_ref(), &dc, &mut buf);
+                let batch = read_fid_events_cached(afd.get_ref(), &dc, &mut buf);
+                metrics.add_reader_decoded(batch.stats.decoded);
+                metrics.add_events_dropped_no_path(batch.stats.dropped_no_path);
+                metrics.add_fanotify_overflows(batch.stats.overflow_events);
+                if batch.stats.overflow_events > 0 {
+                    eprintln!(
+                        "[WARNING] fanotify queue overflow - {} overflow record(s); an unknown number of events were lost",
+                        batch.stats.overflow_events
+                    );
+                }
+                metrics.inc_events_unresolved_rename(batch.stats.rename_unresolved);
+                metrics.add_rename_sides_missing(batch.stats.rename_sides_missing);
+                let events = batch.events;
                 if debug {
                     debug_log!(debug, "fd {} reader: got {} event(s)", raw_fd, events.len());
                 }

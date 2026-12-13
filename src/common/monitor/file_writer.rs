@@ -84,6 +84,7 @@ impl EventLogWriter {
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            self.metrics.add_writer_lagged(n);
                             warning_log!("EventLogWriter dropped {} events (disk too slow)", n);
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
@@ -144,6 +145,8 @@ impl EventLogWriter {
     fn buffer_event(&mut self, event: &FileEvent) {
         if self.disk_buf.len() < MAX_BUFFERED_EVENTS {
             self.disk_buf.push_back(event.clone());
+        } else {
+            self.metrics.add_disk_dropped(1);
         }
         self.metrics
             .set_disk_buffer_events(self.disk_buf.len() as i64);
